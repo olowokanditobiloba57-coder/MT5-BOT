@@ -1,8 +1,8 @@
 import time
 import os
-import yfinance as yf
 import pandas as pd
 from tickerall import Tickerall
+from twelvedata import TDClient
 from datetime import datetime, timedelta, timezone
 
 # --- CONFIGURATION & AUTO-CONNECT ---
@@ -13,9 +13,10 @@ API_KEY = os.getenv("TICKERALL_API_KEY")
 MT5_LOGIN = os.getenv("MT5_LOGIN")
 MT5_PASSWORD = os.getenv("MT5_PASSWORD")
 MT5_SERVER = os.getenv("MT5_SERVER")
+TD_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
-if not all([API_KEY, MT5_LOGIN, MT5_PASSWORD, MT5_SERVER]):
-    print("ERROR: Missing MT5 or TickerAll credentials in GitHub Secrets.")
+if not all([API_KEY, MT5_LOGIN, MT5_PASSWORD, MT5_SERVER, TD_API_KEY]):
+    print("ERROR: Missing API credentials in GitHub Secrets.")
     exit(1)
 
 # --- WEEKEND FILTER ---
@@ -24,10 +25,12 @@ if (now.weekday() == 5) or (now.weekday() == 6 and now.hour < 21) or (now.weekda
     print("🛑 WEEKEND DETECTED: Forex market is closed. Going back to sleep to protect account from gap risk.")
     exit(0)
 
+# Initialize Clients
 client = Tickerall(api_key=API_KEY)
+td = TDClient(apikey=TD_API_KEY)
+
 print("Connecting to NairaProp account via TickerAll (Keep-Alive Mode)...")
 
-# 🚀 FIX 1: Use keep_alive instead of start
 try:
     session = client.sessions.keep_alive(
         broker="mt5",
@@ -77,7 +80,7 @@ ENTRY_FIELD_NAMES = [
     "entry_price", "entry", "open_price", "price_open", "openPrice", "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (Validating Limit Prices)...")
+print("Starting Advanced SMC Bot (Twelve Data Live Feed)...")
 
 
 # --- HELPER FUNCTIONS ---
@@ -308,7 +311,6 @@ def manage_open_trades():
 # --- GLOBAL CLEANUP: Cancel all invalid orders across ALL pairs at once ---
 def cleanup_invalid_orders():
     try:
-        # 🚀 FIX 2: Add wait_ms to list_pending
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
         if not all_pending_orders: return
 
@@ -323,19 +325,23 @@ def cleanup_invalid_orders():
 
             if o_state and o_state != "placed": continue
 
+            # Find the td_symbol for Twelve Data
             yf_symbol = next((yf for yf, mt5 in PAIRS if mt5 == o_symbol), None)
             if not yf_symbol: continue
+            
+            clean_sym = yf_symbol.replace("=X", "").replace("=F", "")
+            td_symbol = "XAU/USD" if clean_sym == "GC" else (clean_sym[:3] + "/" + clean_sym[3:] if len(clean_sym) == 6 else clean_sym)
 
             if o_symbol not in ticker_cache:
-                ticker = yf.Ticker(yf_symbol)
-                df_h1 = ticker.history(period="2d", interval="1h")
-                if isinstance(df_h1.columns, pd.MultiIndex):
-                    df_h1.columns = df_h1.columns.get_level_values(0)
-                if df_h1.empty: continue
-                df_h1["EMA_50"] = df_h1["Close"].ewm(span=50, adjust=False).mean()
-                h1_close = float(df_h1["Close"].iloc[-1])
-                h1_ema = float(df_h1["EMA_50"].iloc[-1])
-                ticker_cache[o_symbol] = (h1_close, h1_close > h1_ema)
+                try:
+                    price_data = td.price(symbol=td_symbol).as_json()
+                    check_price = float(price_data['price'])
+                    df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index()
+                    df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
+                    h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
+                    ticker_cache[o_symbol] = (check_price, h1_bullish)
+                except Exception:
+                    continue
 
             check_price, h1_bullish = ticker_cache[o_symbol]
             is_valid = True
@@ -370,32 +376,51 @@ def cleanup_invalid_orders():
 def check_pair(yf_symbol, mt5_symbol):
     global TRADES_PLACED_THIS_RUN
     
-    print(f"\n--- Checking {mt5_symbol} ({yf_symbol}) ---")
+    # Convert Yahoo Finance symbol to Twelve Data symbol
+    # e.g., "EURUSD=X" -> "EUR/USD", "GC=F" -> "XAU/USD"
+    clean_sym = yf_symbol.replace("=X", "").replace("=F", "")
+    if clean_sym == "GC":
+        td_symbol = "XAU/USD"
+    elif len(clean_sym) == 6:
+        td_symbol = clean_sym[:3] + "/" + clean_sym[3:]
+    else:
+        td_symbol = clean_sym
 
-    live_price = None
-    print(f"   📡 Live price fetch not available via SDK, using yfinance.")
+    print(f"\n--- Checking {mt5_symbol} ({td_symbol}) ---")
 
+    # 1. FETCH LIVE PRICE & CANDLES FROM TWELVE DATA
     try:
-        ticker = yf.Ticker(yf_symbol)
-        df_h1 = ticker.history(period="2d", interval="1h")
-        if isinstance(df_h1.columns, pd.MultiIndex):
-            df_h1.columns = df_h1.columns.get_level_values(0)
-        if df_h1.empty or len(df_h1) < 2:
-            print(f"⚠️ Insufficient H1 data.")
+        # Get real-time price
+        price_data = td.price(symbol=td_symbol).as_json()
+        live_price = float(price_data['price'])
+        print(f"   📡 Live Twelve Data price for {mt5_symbol}: {live_price}")
+
+        # Get M15 historical data
+        df = td.time_series(symbol=td_symbol, interval="15min", outputsize=50).as_pandas()
+        df = df.sort_index(ascending=True) # Ensure chronological order (oldest to newest)
+
+        # Get H1 historical data
+        df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas()
+        df_h1 = df_h1.sort_index(ascending=True)
+
+        if df.empty or df_h1.empty or len(df) < 50:
+            print(f"⚠️ Insufficient data from Twelve Data for {td_symbol}.")
             return
-        df_h1["EMA_50"] = df_h1["Close"].ewm(span=50, adjust=False).mean()
-        h1_close = float(df_h1["Close"].iloc[-1])
-        h1_ema = float(df_h1["EMA_50"].iloc[-1])
+
+        # H1 Trend Calculation
+        df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
+        h1_close = float(df_h1['close'].iloc[-1])
+        h1_ema = float(df_h1['EMA_50'].iloc[-1])
         h1_bullish = h1_close > h1_ema
+
     except Exception as e:
-        print(f"⚠️ H1 Data Error: {repr(e)}")
+        print(f"⚠️ Twelve Data API Error: {repr(e)}")
         return
 
-    check_price = live_price if live_price is not None else h1_close
+    check_price = live_price
 
     # 3. GLOBAL VALIDATION (Includes local memory)
     try:
-        # 🚀 FIX 2: Add wait_ms to list_pending
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
         positions = get_attr_safe(acc_detail, ["positions"], []) or []
@@ -404,7 +429,6 @@ def check_pair(yf_symbol, mt5_symbol):
         
         risky_positions = [pos for pos in positions if not is_position_risk_free(pos)]
         
-        # 🧠 MEMORY FIX
         total_risky_exposure = len(risky_positions) + len(valid_pending_symbols) + TRADES_PLACED_THIS_RUN
 
         if total_risky_exposure >= MAX_OPEN_TRADES:
@@ -425,47 +449,36 @@ def check_pair(yf_symbol, mt5_symbol):
         print(f"⚠️ Error checking global risk/orders: {repr(e)}")
         return
 
-    # 4. FETCH M15 DATA & RUN STRATEGIES
-    try:
-        df = ticker.history(period="5d", interval="15m")
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-    except Exception as e:
-        print(f"⚠️ M15 Data Error: {repr(e)}")
-        return
-
-    if len(df) < 50:
-        return
-
-    current_price = live_price if live_price is not None else float(df["Close"].iloc[-1])
+    # 4. RUN STRATEGIES USING TWELVE DATA CANDLES
+    current_price = live_price
     sl_buffer = get_sl_buffer(mt5_symbol)
 
-    major_high = float(df["High"].iloc[-50:].max())
-    major_low = float(df["Low"].iloc[-50:].min())
+    major_high = float(df["high"].iloc[-50:].max())
+    major_low = float(df["low"].iloc[-50:].min())
 
     # STRATEGY 1: SMC FVG
-    c1_high = float(df["High"].iloc[-3])
-    c1_low = float(df["Low"].iloc[-3])
-    c3_high = float(df["High"].iloc[-1])
-    c3_low = float(df["Low"].iloc[-1])
+    c1_high = float(df["high"].iloc[-3])
+    c1_low = float(df["low"].iloc[-3])
+    c3_high = float(df["high"].iloc[-1])
+    c3_low = float(df["low"].iloc[-1])
 
     if (c3_low > c1_high) and h1_bullish:
         print("🟢 SMC Bullish FVG -> Limit Order")
-        execute_trade(mt5_symbol, "buy", "limit", c1_high, float(df["Low"].iloc[-3:].min()) - sl_buffer, major_high, current_price)
+        execute_trade(mt5_symbol, "buy", "limit", c1_high, float(df["low"].iloc[-3:].min()) - sl_buffer, major_high, current_price)
         return
     elif (c3_high < c1_low) and not h1_bullish:
         print("🔴 SMC Bearish FVG -> Limit Order")
-        execute_trade(mt5_symbol, "sell", "limit", c1_low, float(df["High"].iloc[-3:].max()) + sl_buffer, major_low, current_price)
+        execute_trade(mt5_symbol, "sell", "limit", c1_low, float(df["high"].iloc[-3:].max()) + sl_buffer, major_low, current_price)
         return
 
     # STRATEGY 2: B&R
-    recent_high = float(df["High"].iloc[-25:-1].max())
-    recent_low = float(df["Low"].iloc[-25:-1].min())
-    prev_close = float(df["Close"].iloc[-2])
-    curr_open = float(df["Open"].iloc[-1])
-    curr_close = float(df["Close"].iloc[-1])
-    curr_low = float(df["Low"].iloc[-1])
-    curr_high = float(df["High"].iloc[-1])
+    recent_high = float(df["high"].iloc[-25:-1].max())
+    recent_low = float(df["low"].iloc[-25:-1].min())
+    prev_close = float(df["close"].iloc[-2])
+    curr_open = float(df["open"].iloc[-1])
+    curr_close = float(df["close"].iloc[-1])
+    curr_low = float(df["low"].iloc[-1])
+    curr_high = float(df["high"].iloc[-1])
 
     if (prev_close > recent_high) and (curr_low <= recent_high) and (curr_close > curr_open) and h1_bullish:
         print("🟢 Bullish B&R -> Limit Order")
@@ -480,7 +493,7 @@ def check_pair(yf_symbol, mt5_symbol):
     body_size = abs(curr_close - curr_open)
     lower_wick = min(curr_open, curr_close) - curr_low
     upper_wick = curr_high - max(curr_open, curr_close)
-    prev_open = float(df["Open"].iloc[-2])
+    prev_open = float(df["open"].iloc[-2])
 
     bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
     bull_engulf = (prev_close < prev_open) and (curr_close > curr_open) and (curr_close > prev_open) and (curr_open < prev_close)
@@ -499,8 +512,7 @@ def check_pair(yf_symbol, mt5_symbol):
     print("No clear setup right now.")
 
 
-# --- HELPER FUNCTION TO PLACE TRADE (FORCE MARKET FOR GOLD) ---
-# --- HELPER FUNCTION TO PLACE TRADE (STRICT LIMIT VALIDATION) ---
+# --- HELPER FUNCTION TO PLACE TRADE (MIN SL DISTANCE & LIMIT VALIDATION) ---
 def execute_trade(symbol, side, order_type, entry_price, sl, original_major_target, current_price):
     global TRADES_PLACED_THIS_RUN
 
@@ -524,21 +536,18 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
         print(f"❌ Invalid risk_distance (0) for {symbol}. Aborting order.")
         return
 
-    # 🛑 SAFETY CHECK 2: Strict Limit Order Validation
+    # 🛑 SAFETY CHECK 2: Validate Limit Order placement
     if order_type == "limit":
-        # We use a small buffer to account for yfinance delay
-        if "XAU" in symbol: buffer = 0.5  # 50 cents for Gold
-        elif "JPY" in symbol: buffer = 0.02 # 2 pips for JPY
-        else: buffer = 0.0002 # 2 pips for standard pairs
+        # Since Twelve Data is real-time, we use a much smaller buffer (just enough for spread)
+        if "XAU" in symbol: buffer = 0.50
+        elif "JPY" in symbol: buffer = 0.05
+        else: buffer = 0.0005
 
-        # A BUY LIMIT must be placed BELOW the current market price
         if order_side == "BUY" and fmt_entry >= (current_price - buffer):
-            print(f"❌ ABORTING LIMIT: BUY entry ({fmt_entry}) is not below current price ({current_price}). Setup is invalid.")
+            print(f"❌ ABORTING LIMIT: BUY entry ({fmt_entry}) is too close to or above current price ({current_price}). Broker would reject.")
             return
-        
-        # A SELL LIMIT must be placed ABOVE the current market price
         elif order_side == "SELL" and fmt_entry <= (current_price + buffer):
-            print(f"❌ ABORTING LIMIT: SELL entry ({fmt_entry}) is not above current price ({current_price}). Setup is invalid.")
+            print(f"❌ ABORTING LIMIT: SELL entry ({fmt_entry}) is too close to or below current price ({current_price}). Broker would reject.")
             return
 
     if order_side == "BUY":
@@ -589,5 +598,6 @@ else:
         print("✅ Scanning pairs...")
         for yf_sym, mt5_sym in PAIRS:
             check_pair(yf_sym, mt5_sym)
-            time.sleep(10)
+            # Increased sleep to 15 seconds to respect Twelve Data's 8 requests/minute limit
+            time.sleep(15) 
 print("\nFinished. Going back to sleep.")
