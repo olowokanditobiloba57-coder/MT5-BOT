@@ -22,7 +22,7 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install tickerall yfinance pandas numpy forexfactory
+        pip install tickerall twelvedata pandas numpy forexfactory
 
     - name: Run the bot
       env:
@@ -30,4 +30,5 @@ jobs:
         MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
         MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
         MT5_SERVER: ${{ secrets.MT5_SERVER }}
+        TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
       run: python multi_tf_bot.py
