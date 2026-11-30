@@ -25,18 +25,13 @@ if (now.weekday() == 5) or (now.weekday() == 6 and now.hour < 21) or (now.weekda
     print("🛑 WEEKEND DETECTED: Forex market is closed. Going back to sleep to protect account from gap risk.")
     exit(0)
 
-# Initialize Clients
 client = Tickerall(api_key=API_KEY)
 td = TDClient(apikey=TD_API_KEY)
-
 print("Connecting to NairaProp account via TickerAll (Keep-Alive Mode)...")
 
 try:
     session = client.sessions.keep_alive(
-        broker="mt5",
-        server=MT5_SERVER,
-        account=int(MT5_LOGIN),
-        password=MT5_PASSWORD,
+        broker="mt5", server=MT5_SERVER, account=int(MT5_LOGIN), password=MT5_PASSWORD,
     )
     ACCOUNT_ID = session.account_id
     print(f"✅ Connected! Account ID: {ACCOUNT_ID}")
@@ -47,18 +42,19 @@ except Exception as e:
 # --- SAFETY LIMITS ---
 MAX_OPEN_TRADES = 2
 
-# 🛑 Minimum SL distances separated by pair type
+# 🛑 MINIMUM SL (Set to 0.0 to allow pure structural sniper entries)
 MIN_SL_PIPS_STANDARD = 0.0  
 MIN_SL_PIPS_JPY = 0.0       
 MIN_SL_PIPS_GOLD = 0.0     
 
+# 🛑 MAXIMUM SL (Protects account from massive liquidity sweeps)
+MAX_SL_PIPS_STANDARD = 60.0  # 60 pips max risk on EURUSD/GBPUSD
+MAX_SL_PIPS_JPY = 80.0       # 80 pips max risk on GBPJPY/AUDJPY
+MAX_SL_GOLD = 15.0           # $15.00 max risk on XAUUSD
+
 # --- FIXED LOT SIZES (Exness 'm' suffix) ---
 LOT_SIZES = {
-    "EURUSDm": "0.05",
-    "GBPUSDm": "0.05",
-    "GBPJPYm": "0.02",
-    "AUDJPYm": "0.02",
-    "XAUUSDm": "0.01",
+    "EURUSDm": "0.05", "GBPUSDm": "0.05", "GBPJPYm": "0.02", "AUDJPYm": "0.02", "XAUUSDm": "0.01",
 }
 DEFAULT_LOT_SIZE = "0.01"
 
@@ -80,7 +76,7 @@ ENTRY_FIELD_NAMES = [
     "entry_price", "entry", "open_price", "price_open", "openPrice", "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (Twelve Data Live Feed)...")
+print("Starting Advanced SMC Bot (Twelve Data Live Feed & Sweep Logic)...")
 
 
 # --- HELPER FUNCTIONS ---
@@ -222,36 +218,23 @@ def manage_open_trades():
             if current_sl > 0 and current_price > 0:
                 buffer = get_sl_buffer(symbol)
                 if side == "buy" and current_price < (current_sl - buffer):
-                    print(f"👻 GHOST TRADE DETECTED on {symbol} (#{ticket}). Price ({current_price}) is below SL ({current_sl}). Force closing...")
-                    try:
-                        client.positions.close(ACCOUNT_ID, ticket=ticket)
-                        print(f"   ✅ Ghost trade closed successfully.")
-                    except Exception as e:
-                        print(f"   ❌ Failed to close ghost trade: {repr(e)}")
+                    print(f"👻 GHOST TRADE DETECTED on {symbol} (#{ticket}). Force closing...")
+                    try: client.positions.close(ACCOUNT_ID, ticket=ticket)
+                    except Exception as e: print(f"   ❌ Failed: {repr(e)}")
                     continue  
-                    
                 elif side == "sell" and current_price > (current_sl + buffer):
-                    print(f"👻 GHOST TRADE DETECTED on {symbol} (#{ticket}). Price ({current_price}) is above SL ({current_sl}). Force closing...")
-                    try:
-                        client.positions.close(ACCOUNT_ID, ticket=ticket)
-                        print(f"   ✅ Ghost trade closed successfully.")
-                    except Exception as e:
-                        print(f"   ❌ Failed to close ghost trade: {repr(e)}")
+                    print(f"👻 GHOST TRADE DETECTED on {symbol} (#{ticket}). Force closing...")
+                    try: client.positions.close(ACCOUNT_ID, ticket=ticket)
+                    except Exception as e: print(f"   ❌ Failed: {repr(e)}")
                     continue  
 
-            # --- Normal Trailing Stop Logic Below ---
-            if entry <= 0.0 or current_price <= 0.0:
-                continue
+            if entry <= 0.0 or current_price <= 0.0: continue
 
-            if current_sl > 0.0:
-                risk_distance = abs(entry - current_sl)
-            elif tp > 0.0:
-                risk_distance = abs(tp - entry) / MIN_RR_RATIO
-            else:
-                risk_distance = 0.0
+            if current_sl > 0.0: risk_distance = abs(entry - current_sl)
+            elif tp > 0.0: risk_distance = abs(tp - entry) / MIN_RR_RATIO
+            else: risk_distance = 0.0
 
-            if risk_distance <= 0:
-                continue
+            if risk_distance <= 0: continue
 
             buf = get_pip_buffer(symbol, tier_step=1)
             new_sl = None
@@ -259,17 +242,11 @@ def manage_open_trades():
             if side == "buy":
                 profit_r = (current_price - entry) / risk_distance
                 print(f"   📈 {symbol} (#{ticket}) BUY profit_r={profit_r:.2f}R")
-
-                if profit_r >= 2.5:
-                    candidate = max(entry + (risk_distance * 1.5) + buf, current_price - risk_distance)
-                elif profit_r >= 2.0:
-                    candidate = entry + (risk_distance * 1.0) + buf
-                elif profit_r >= 1.5:
-                    candidate = entry + (risk_distance * 0.5) + buf
-                elif profit_r >= 1.0:
-                    candidate = entry + buf
-                else:
-                    candidate = None
+                if profit_r >= 2.5: candidate = max(entry + (risk_distance * 1.5) + buf, current_price - risk_distance)
+                elif profit_r >= 2.0: candidate = entry + (risk_distance * 1.0) + buf
+                elif profit_r >= 1.5: candidate = entry + (risk_distance * 0.5) + buf
+                elif profit_r >= 1.0: candidate = entry + buf
+                else: candidate = None
 
                 if candidate is not None:
                     formatted_candidate = fmt_price(symbol, candidate)
@@ -279,17 +256,11 @@ def manage_open_trades():
             elif side == "sell":
                 profit_r = (entry - current_price) / risk_distance
                 print(f"   📉 {symbol} (#{ticket}) SELL profit_r={profit_r:.2f}R")
-
-                if profit_r >= 2.5:
-                    candidate = min(entry - (risk_distance * 1.5) - buf, current_price + risk_distance)
-                elif profit_r >= 2.0:
-                    candidate = entry - (risk_distance * 1.0) - buf
-                elif profit_r >= 1.5:
-                    candidate = entry - (risk_distance * 0.5) - buf
-                elif profit_r >= 1.0:
-                    candidate = entry - buf
-                else:
-                    candidate = None
+                if profit_r >= 2.5: candidate = min(entry - (risk_distance * 1.5) - buf, current_price + risk_distance)
+                elif profit_r >= 2.0: candidate = entry - (risk_distance * 1.0) - buf
+                elif profit_r >= 1.5: candidate = entry - (risk_distance * 0.5) - buf
+                elif profit_r >= 1.0: candidate = entry - buf
+                else: candidate = None
 
                 if candidate is not None:
                     formatted_candidate = fmt_price(symbol, candidate)
@@ -301,14 +272,13 @@ def manage_open_trades():
                 try:
                     print(f"🛡️ Modifying SL for {symbol} (#{ticket}) from {current_sl} -> {new_sl}")
                     client.positions.modify(ACCOUNT_ID, ticket=ticket, stop_loss=new_sl)
-                except Exception as mod_err:
-                    print(f"   ❌ Failed to modify SL: {repr(mod_err)}")
+                except Exception as mod_err: print(f"   ❌ Failed: {repr(mod_err)}")
 
     except Exception as e:
         print(f"❌ Trade management error: {repr(e)}")
 
 
-# --- GLOBAL CLEANUP: Cancel all invalid orders across ALL pairs at once ---
+# --- GLOBAL CLEANUP ---
 def cleanup_invalid_orders():
     try:
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
@@ -325,7 +295,6 @@ def cleanup_invalid_orders():
 
             if o_state and o_state != "placed": continue
 
-            # Find the td_symbol for Twelve Data
             yf_symbol = next((yf for yf, mt5 in PAIRS if mt5 == o_symbol), None)
             if not yf_symbol: continue
             
@@ -340,93 +309,60 @@ def cleanup_invalid_orders():
                     df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
                     h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
                     ticker_cache[o_symbol] = (check_price, h1_bullish)
-                except Exception:
-                    continue
+                except Exception: continue
 
             check_price, h1_bullish = ticker_cache[o_symbol]
             is_valid = True
             reason = ""
 
-            if o_side == "sell" and h1_bullish:
-                is_valid = False; reason = "H1 trend flipped Bullish"
-            elif o_side == "buy" and not h1_bullish:
-                is_valid = False; reason = "H1 trend flipped Bearish"
+            if o_side == "sell" and h1_bullish: is_valid = False; reason = "H1 trend flipped Bullish"
+            elif o_side == "buy" and not h1_bullish: is_valid = False; reason = "H1 trend flipped Bearish"
             elif check_price > 0 and o_sl > 0:
-                if o_side == "sell" and check_price > o_sl:
-                    is_valid = False; reason = f"Price blew past SELL SL"
-                elif o_side == "buy" and check_price < o_sl:
-                    is_valid = False; reason = f"Price blew past BUY SL"
+                if o_side == "sell" and check_price > o_sl: is_valid = False; reason = f"Price blew past SELL SL"
+                elif o_side == "buy" and check_price < o_sl: is_valid = False; reason = f"Price blew past BUY SL"
             if is_valid and check_price > 0 and o_tp > 0:
-                if o_side == "sell" and check_price <= o_tp:
-                    is_valid = False; reason = f"Price reached SELL TP"
-                elif o_side == "buy" and check_price >= o_tp:
-                    is_valid = False; reason = f"Price reached BUY TP"
+                if o_side == "sell" and check_price <= o_tp: is_valid = False; reason = f"Price reached SELL TP"
+                elif o_side == "buy" and check_price >= o_tp: is_valid = False; reason = f"Price reached BUY TP"
 
             if not is_valid and o_id is not None:
                 print(f"🗑️ Canceling INVALID {o_side.upper()} limit on {o_symbol}. Reason: {reason}")
-                try:
-                    client.orders.cancel_pending(ACCOUNT_ID, o_id)
-                except Exception as c_err:
-                    print(f"   ⚠️ Failed to cancel: {repr(c_err)}")
-    except Exception as e:
-        print(f"⚠️ Error during global cleanup: {repr(e)}")
+                try: client.orders.cancel_pending(ACCOUNT_ID, o_id)
+                except Exception as c_err: print(f"   ⚠️ Failed to cancel: {repr(c_err)}")
+    except Exception as e: print(f"⚠️ Error during global cleanup: {repr(e)}")
 
 
 # --- STRATEGY & EXECUTION ---
 def check_pair(yf_symbol, mt5_symbol):
     global TRADES_PLACED_THIS_RUN
-    
-    # Convert Yahoo Finance symbol to Twelve Data symbol
-    # e.g., "EURUSD=X" -> "EUR/USD", "GC=F" -> "XAU/USD"
     clean_sym = yf_symbol.replace("=X", "").replace("=F", "")
-    if clean_sym == "GC":
-        td_symbol = "XAU/USD"
-    elif len(clean_sym) == 6:
-        td_symbol = clean_sym[:3] + "/" + clean_sym[3:]
-    else:
-        td_symbol = clean_sym
+    td_symbol = "XAU/USD" if clean_sym == "GC" else (clean_sym[:3] + "/" + clean_sym[3:] if len(clean_sym) == 6 else clean_sym)
 
     print(f"\n--- Checking {mt5_symbol} ({td_symbol}) ---")
 
-    # 1. FETCH LIVE PRICE & CANDLES FROM TWELVE DATA
     try:
-        # Get real-time price
         price_data = td.price(symbol=td_symbol).as_json()
         live_price = float(price_data['price'])
-        print(f"   📡 Live Twelve Data price for {mt5_symbol}: {live_price}")
+        print(f"   📡 Live Twelve Data price: {live_price}")
 
-        # Get M15 historical data
-        df = td.time_series(symbol=td_symbol, interval="15min", outputsize=50).as_pandas()
-        df = df.sort_index(ascending=True) # Ensure chronological order (oldest to newest)
+        df = td.time_series(symbol=td_symbol, interval="15min", outputsize=50).as_pandas().sort_index(ascending=True)
+        df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index(ascending=True)
 
-        # Get H1 historical data
-        df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas()
-        df_h1 = df_h1.sort_index(ascending=True)
+        if df.empty or df_h1.empty or len(df) < 50: return
 
-        if df.empty or df_h1.empty or len(df) < 50:
-            print(f"⚠️ Insufficient data from Twelve Data for {td_symbol}.")
-            return
-
-        # H1 Trend Calculation
         df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
-        h1_close = float(df_h1['close'].iloc[-1])
-        h1_ema = float(df_h1['EMA_50'].iloc[-1])
-        h1_bullish = h1_close > h1_ema
-
+        h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
     except Exception as e:
         print(f"⚠️ Twelve Data API Error: {repr(e)}")
         return
 
     check_price = live_price
 
-    # 3. GLOBAL VALIDATION (Includes local memory)
     try:
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
         positions = get_attr_safe(acc_detail, ["positions"], []) or []
 
         valid_pending_symbols = [str(get_attr_safe(o, ["symbol", "instrument"], "")) for o in all_pending_orders if str(get_attr_safe(o, ["state", "status"], "")).lower() == "placed"]
-        
         risky_positions = [pos for pos in positions if not is_position_risk_free(pos)]
         
         total_risky_exposure = len(risky_positions) + len(valid_pending_symbols) + TRADES_PLACED_THIS_RUN
@@ -434,85 +370,131 @@ def check_pair(yf_symbol, mt5_symbol):
         if total_risky_exposure >= MAX_OPEN_TRADES:
             print(f"🛑 MAX RISKY EXPOSURE REACHED ({total_risky_exposure}/{MAX_OPEN_TRADES}). Skipping.")
             return
-
         if mt5_symbol in valid_pending_symbols:
             print(f"ℹ️ Valid pending order already exists for {mt5_symbol}. Skipping.")
             return
-
         for pos in positions:
-            pos_symbol = str(get_attr_safe(pos, ["symbol", "instrument"], ""))
-            if pos_symbol == mt5_symbol:
+            if str(get_attr_safe(pos, ["symbol", "instrument"], "")) == mt5_symbol:
                 print(f"ℹ️ Active position already exists for {mt5_symbol}. Skipping.")
                 return
-
     except Exception as e:
-        print(f"⚠️ Error checking global risk/orders: {repr(e)}")
+        print(f"⚠️ Error checking global risk: {repr(e)}")
         return
 
-    # 4. RUN STRATEGIES USING TWELVE DATA CANDLES
     current_price = live_price
     sl_buffer = get_sl_buffer(mt5_symbol)
 
     major_high = float(df["high"].iloc[-50:].max())
     major_low = float(df["low"].iloc[-50:].min())
 
-    # STRATEGY 1: SMC FVG
+    # ==========================================
+    # STRATEGY 1: SMC FVG (With Liquidity Sweep)
+    # ==========================================
     c1_high = float(df["high"].iloc[-3])
     c1_low = float(df["low"].iloc[-3])
     c3_high = float(df["high"].iloc[-1])
     c3_low = float(df["low"].iloc[-1])
+    curr_close = float(df["close"].iloc[-1])
+
+    # Sweep detection (last 20 candles)
+    recent_lows = df["low"].iloc[-20:-1]
+    recent_highs = df["high"].iloc[-20:-1]
+    major_swing_low = float(recent_lows.min())
+    major_swing_high = float(recent_highs.max())
+
+    bullish_sweep = (float(df["low"].iloc[-1]) < major_swing_low) and (curr_close > major_swing_low)
+    bearish_sweep = (float(df["high"].iloc[-1]) > major_swing_high) and (curr_close < major_swing_high)
 
     if (c3_low > c1_high) and h1_bullish:
         print("🟢 SMC Bullish FVG -> Limit Order")
-        execute_trade(mt5_symbol, "buy", "limit", c1_high, float(df["low"].iloc[-3:].min()) - sl_buffer, major_high, current_price)
+        if bullish_sweep:
+            print("   🛡️ Liquidity Sweep Detected! SL below sweep wick.")
+            sl = float(df["low"].iloc[-1]) - sl_buffer 
+        else:
+            sl = float(df["low"].iloc[-3:].min()) - sl_buffer
+        execute_trade(mt5_symbol, "buy", "limit", c1_high, sl, major_high, current_price)
         return
     elif (c3_high < c1_low) and not h1_bullish:
         print("🔴 SMC Bearish FVG -> Limit Order")
-        execute_trade(mt5_symbol, "sell", "limit", c1_low, float(df["high"].iloc[-3:].max()) + sl_buffer, major_low, current_price)
+        if bearish_sweep:
+            print("   🛡️ Liquidity Sweep Detected! SL above sweep wick.")
+            sl = float(df["high"].iloc[-1]) + sl_buffer
+        else:
+            sl = float(df["high"].iloc[-3:].max()) + sl_buffer
+        execute_trade(mt5_symbol, "sell", "limit", c1_low, sl, major_low, current_price)
         return
 
-    # STRATEGY 2: B&R
+    # ==========================================
+    # STRATEGY 2: B&R (Retest acts as micro-sweep)
+    # ==========================================
     recent_high = float(df["high"].iloc[-25:-1].max())
     recent_low = float(df["low"].iloc[-25:-1].min())
     prev_close = float(df["close"].iloc[-2])
     curr_open = float(df["open"].iloc[-1])
-    curr_close = float(df["close"].iloc[-1])
     curr_low = float(df["low"].iloc[-1])
     curr_high = float(df["high"].iloc[-1])
 
     if (prev_close > recent_high) and (curr_low <= recent_high) and (curr_close > curr_open) and h1_bullish:
         print("🟢 Bullish B&R -> Limit Order")
-        execute_trade(mt5_symbol, "buy", "limit", recent_high, curr_low - sl_buffer, major_high, current_price)
+        sl = curr_low - sl_buffer
+        execute_trade(mt5_symbol, "buy", "limit", recent_high, sl, major_high, current_price)
         return
     elif (prev_close < recent_low) and (curr_high >= recent_low) and (curr_close < curr_open) and not h1_bullish:
         print("🔴 Bearish B&R -> Limit Order")
-        execute_trade(mt5_symbol, "sell", "limit", recent_low, curr_high + sl_buffer, major_low, current_price)
+        sl = curr_high + sl_buffer
+        execute_trade(mt5_symbol, "sell", "limit", recent_low, sl, major_low, current_price)
         return
 
-    # STRATEGY 3: APA
-    body_size = abs(curr_close - curr_open)
-    lower_wick = min(curr_open, curr_close) - curr_low
-    upper_wick = curr_high - max(curr_open, curr_close)
-    prev_open = float(df["open"].iloc[-2])
+# ==========================================
+# STRATEGY 3: APA (Advanced Price Action)
+# ==========================================
 
-    bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
-    bull_engulf = (prev_close < prev_open) and (curr_close > curr_open) and (curr_close > prev_open) and (curr_open < prev_close)
-    bear_pin = (upper_wick > (body_size * 2)) and (lower_wick < body_size) and (curr_close < curr_open)
-    bear_engulf = (prev_close > prev_open) and (curr_close < curr_open) and (curr_close < prev_open) and (curr_open > prev_close)
+# 1. Calculate the size of the candle body and wicks
+body_size = abs(curr_close - curr_open)
+lower_wick = min(curr_open, curr_close) - curr_low
+upper_wick = curr_high - max(curr_open, curr_close)
+prev_open = float(df["open"].iloc[-2])
 
-    if (bull_pin or bull_engulf) and h1_bullish:
-        print("🟢 APA Bullish -> Market Order")
-        execute_trade(mt5_symbol, "buy", "market", current_price, curr_low - sl_buffer, major_high, current_price)
-        return
-    elif (bear_pin or bear_engulf) and not h1_bullish:
-        print("🔴 APA Bearish -> Market Order")
-        execute_trade(mt5_symbol, "sell", "market", current_price, curr_high + sl_buffer, major_low, current_price)
-        return
+# 2. Detect the Patterns
+# Bullish Pin Bar: Long lower wick (at least 2x the body), tiny upper wick, closes green
+bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
 
-    print("No clear setup right now.")
+# Bullish Engulfing: Prev candle was red, current candle is green and completely engulfs the prev body
+bull_engulf = (prev_close < prev_open) and (curr_close > curr_open) and (curr_close > prev_open) and (curr_open < prev_close)
+
+# Bearish Pin Bar: Long upper wick (at least 2x the body), tiny lower wick, closes red
+bear_pin = (upper_wick > (body_size * 2)) and (lower_wick < body_size) and (curr_close < curr_open)
+
+# Bearish Engulfing: Prev candle was green, current candle is red and completely engulfs the prev body
+bear_engulf = (prev_close > prev_open) and (curr_close < curr_open) and (curr_close < prev_open) and (curr_open > prev_close)
+
+# 3. Execution Logic
+# If a Bullish Pattern is found AND the H1 trend is Bullish
+if (bull_pin or bull_engulf) and h1_bullish:
+    print("🟢 APA Bullish -> Market Order")
+    
+    # Stop Loss: Placed just below the current candle's low (the sweep wick)
+    sl = curr_low - sl_buffer 
+    
+    # Place Market Order
+    execute_trade(mt5_symbol, "buy", "market", current_price, sl, major_high, current_price)
+    return
+    
+# If a Bearish Pattern is found AND the H1 trend is Bearish
+elif (bear_pin or bear_engulf) and not h1_bullish:
+    print("🔴 APA Bearish -> Market Order")
+    
+    # Stop Loss: Placed just above the current candle's high (the sweep wick)
+    sl = curr_high + sl_buffer
+    
+    # Place Market Order
+    execute_trade(mt5_symbol, "sell", "market", current_price, sl, major_low, current_price)
+    return
+    
+print("No clear setup right now")
 
 
-# --- HELPER FUNCTION TO PLACE TRADE (MIN SL DISTANCE & LIMIT VALIDATION) ---
+# --- HELPER FUNCTION TO PLACE TRADE (MAX SL PROTECTION) ---
 def execute_trade(symbol, side, order_type, entry_price, sl, original_major_target, current_price):
     global TRADES_PLACED_THIS_RUN
 
@@ -523,14 +505,21 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
     fmt_sl = fmt_price(symbol, sl)
     risk_distance = abs(fmt_entry - fmt_sl)
 
-    # 🛑 SAFETY CHECK 1: Minimum SL distance
-    if "JPY" in symbol: min_sl = MIN_SL_PIPS_JPY * 0.01
-    elif "XAU" in symbol: min_sl = MIN_SL_PIPS_GOLD * 0.01
-    else: min_sl = MIN_SL_PIPS_STANDARD * 0.0001
-
-    if risk_distance < min_sl:
-        print(f"❌ ABORTING TRADE: SL too tight for {symbol}. Risk ({risk_distance:.5f}) < min ({min_sl:.5f}).")
-        return
+    # 🛑 SAFETY CHECK 1: Maximum SL Limits (Protect against massive sweeps)
+    if "XAU" in symbol:
+        if risk_distance > MAX_SL_GOLD:
+            print(f"❌ ABORTING TRADE: Gold SL too wide. Risk ({risk_distance:.2f}) > max allowed ({MAX_SL_GOLD}).")
+            return
+    elif "JPY" in symbol:
+        risk_pips = risk_distance * 100 
+        if risk_pips > MAX_SL_PIPS_JPY:
+            print(f"❌ ABORTING TRADE: {symbol} SL too wide. Risk ({risk_pips:.1f} pips) > max allowed ({MAX_SL_PIPS_JPY}).")
+            return
+    else:
+        risk_pips = risk_distance * 10000 
+        if risk_pips > MAX_SL_PIPS_STANDARD:
+            print(f"❌ ABORTING TRADE: {symbol} SL too wide. Risk ({risk_pips:.1f} pips) > max allowed ({MAX_SL_PIPS_STANDARD}).")
+            return
 
     if risk_distance <= 0:
         print(f"❌ Invalid risk_distance (0) for {symbol}. Aborting order.")
@@ -538,16 +527,15 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
 
     # 🛑 SAFETY CHECK 2: Validate Limit Order placement
     if order_type == "limit":
-        # Since Twelve Data is real-time, we use a much smaller buffer (just enough for spread)
         if "XAU" in symbol: buffer = 0.50
         elif "JPY" in symbol: buffer = 0.05
         else: buffer = 0.0005
 
         if order_side == "BUY" and fmt_entry >= (current_price - buffer):
-            print(f"❌ ABORTING LIMIT: BUY entry ({fmt_entry}) is too close to or above current price ({current_price}). Broker would reject.")
+            print(f"❌ ABORTING LIMIT: BUY entry ({fmt_entry}) is too close to current price ({current_price}).")
             return
         elif order_side == "SELL" and fmt_entry <= (current_price + buffer):
-            print(f"❌ ABORTING LIMIT: SELL entry ({fmt_entry}) is too close to or below current price ({current_price}). Broker would reject.")
+            print(f"❌ ABORTING LIMIT: SELL entry ({fmt_entry}) is too close to current price ({current_price}).")
             return
 
     if order_side == "BUY":
@@ -556,7 +544,6 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
         raw_tp = min(float(original_major_target), fmt_entry - (risk_distance * MIN_RR_RATIO))
 
     fmt_tp = fmt_price(symbol, raw_tp)
-
     print(f"🎯 Placing {order_side} {symbol} via {order_type.upper()} | Entry={fmt_entry} | Lots={current_lot} | SL={fmt_sl} | TP={fmt_tp}")
 
     try:
@@ -572,22 +559,17 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
                 volume=current_lot, stop_loss=fmt_sl, take_profit=fmt_tp,
             )
             print(f"✅ MARKET ORDER PLACED! Response: {res}")
-            
         TRADES_PLACED_THIS_RUN += 1
-        
     except Exception as e:
         print(f"❌ Trade placement error for {symbol} ({order_type}): {repr(e)}")
 
 
 # --- MAIN RUN ---
 TRADES_PLACED_THIS_RUN = 0
-
 print("1. Managing open trades (Trailing Stop Engine & Ghost Cleanup)...")
 manage_open_trades()
-
 print("\n2. Cleaning up invalid pending orders...")
 cleanup_invalid_orders()
-
 print("\n3. Checking NairaProp Rules...")
 if not check_prop_firm_rules():
     print("🛑 Stopping all trading for this cycle.")
@@ -598,6 +580,5 @@ else:
         print("✅ Scanning pairs...")
         for yf_sym, mt5_sym in PAIRS:
             check_pair(yf_sym, mt5_sym)
-            # Increased sleep to 15 seconds to respect Twelve Data's 8 requests/minute limit
-            time.sleep(15) 
+            time.sleep(20) # Increased to 20s for Twelve Data rate limits
 print("\nFinished. Going back to sleep.")
