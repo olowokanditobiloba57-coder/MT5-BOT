@@ -445,53 +445,31 @@ def check_pair(yf_symbol, mt5_symbol):
         execute_trade(mt5_symbol, "sell", "limit", recent_low, sl, major_low, current_price)
         return
 
-# ==========================================
-# STRATEGY 3: APA (Advanced Price Action)
-# ==========================================
+    # ==========================================
+    # STRATEGY 3: APA (Pin bar wick is the sweep)
+    # ==========================================
+    body_size = abs(curr_close - curr_open)
+    lower_wick = min(curr_open, curr_close) - curr_low
+    upper_wick = curr_high - max(curr_open, curr_close)
+    prev_open = float(df["open"].iloc[-2])
 
-# 1. Calculate the size of the candle body and wicks
-body_size = abs(curr_close - curr_open)
-lower_wick = min(curr_open, curr_close) - curr_low
-upper_wick = curr_high - max(curr_open, curr_close)
-prev_open = float(df["open"].iloc[-2])
+    bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
+    bull_engulf = (prev_close < prev_open) and (curr_close > curr_open) and (curr_close > prev_open) and (curr_open < prev_close)
+    bear_pin = (upper_wick > (body_size * 2)) and (lower_wick < body_size) and (curr_close < curr_open)
+    bear_engulf = (prev_close > prev_open) and (curr_close < curr_open) and (curr_close < prev_open) and (curr_open > prev_close)
 
-# 2. Detect the Patterns
-# Bullish Pin Bar: Long lower wick (at least 2x the body), tiny upper wick, closes green
-bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
+    if (bull_pin or bull_engulf) and h1_bullish:
+        print("🟢 APA Bullish -> Market Order")
+        sl = curr_low - sl_buffer
+        execute_trade(mt5_symbol, "buy", "market", current_price, sl, major_high, current_price)
+        return
+    elif (bear_pin or bear_engulf) and not h1_bullish:
+        print("🔴 APA Bearish -> Market Order")
+        sl = curr_high + sl_buffer
+        execute_trade(mt5_symbol, "sell", "market", current_price, sl, major_low, current_price)
+        return
 
-# Bullish Engulfing: Prev candle was red, current candle is green and completely engulfs the prev body
-bull_engulf = (prev_close < prev_open) and (curr_close > curr_open) and (curr_close > prev_open) and (curr_open < prev_close)
-
-# Bearish Pin Bar: Long upper wick (at least 2x the body), tiny lower wick, closes red
-bear_pin = (upper_wick > (body_size * 2)) and (lower_wick < body_size) and (curr_close < curr_open)
-
-# Bearish Engulfing: Prev candle was green, current candle is red and completely engulfs the prev body
-bear_engulf = (prev_close > prev_open) and (curr_close < curr_open) and (curr_close < prev_open) and (curr_open > prev_close)
-
-# 3. Execution Logic
-# If a Bullish Pattern is found AND the H1 trend is Bullish
-if (bull_pin or bull_engulf) and h1_bullish:
-    print("🟢 APA Bullish -> Market Order")
-    
-    # Stop Loss: Placed just below the current candle's low (the sweep wick)
-    sl = curr_low - sl_buffer 
-    
-    # Place Market Order
-    execute_trade(mt5_symbol, "buy", "market", current_price, sl, major_high, current_price)
-    return
-    
-# If a Bearish Pattern is found AND the H1 trend is Bearish
-elif (bear_pin or bear_engulf) and not h1_bullish:
-    print("🔴 APA Bearish -> Market Order")
-    
-    # Stop Loss: Placed just above the current candle's high (the sweep wick)
-    sl = curr_high + sl_buffer
-    
-    # Place Market Order
-    execute_trade(mt5_symbol, "sell", "market", current_price, sl, major_low, current_price)
-    return
-    
- print("No clear setup right now")
+    print("No clear setup right now.")
 
 
 # --- HELPER FUNCTION TO PLACE TRADE (MAX SL PROTECTION) ---
