@@ -491,7 +491,7 @@ elif (bear_pin or bear_engulf) and not h1_bullish:
     execute_trade(mt5_symbol, "sell", "market", current_price, sl, major_low, current_price)
     return
     
-print("No clear setup right now")
+ print("No clear setup right now")
 
 
 # --- HELPER FUNCTION TO PLACE TRADE (MAX SL PROTECTION) ---
