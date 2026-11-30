@@ -558,5 +558,5 @@ else:
         print("✅ Scanning pairs...")
         for yf_sym, mt5_sym in PAIRS:
             check_pair(yf_sym, mt5_sym)
-            time.sleep(20) # Increased to 20s for Twelve Data rate limits
+            time.sleep(30) # Increased to 30s for Twelve Data rate limits
 print("\nFinished. Going back to sleep.")
