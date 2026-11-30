@@ -48,9 +48,9 @@ except Exception as e:
 MAX_OPEN_TRADES = 2
 
 # 🛑 Minimum SL distances separated by pair type
-MIN_SL_PIPS_STANDARD = 15.0  
-MIN_SL_PIPS_JPY = 20.0       
-MIN_SL_PIPS_GOLD = 200.0     
+MIN_SL_PIPS_STANDARD = 0.0  
+MIN_SL_PIPS_JPY = 0.0       
+MIN_SL_PIPS_GOLD = 0.0     
 
 # --- FIXED LOT SIZES (Exness 'm' suffix) ---
 LOT_SIZES = {
