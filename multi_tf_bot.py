@@ -43,10 +43,10 @@ except Exception as e:
 # --- SAFETY LIMITS ---
 MAX_OPEN_TRADES = 2
 
-# 🛑 MINIMUM SL (Set to 0.0 to allow pure structural sniper entries)
-MIN_SL_PIPS_STANDARD = 0.0  
-MIN_SL_PIPS_JPY = 0.0       
-MIN_SL_PIPS_GOLD = 0.0     
+# 🛑 MINIMUM SL (Restored to protect against spread and noise)
+MIN_SL_PIPS_STANDARD = 15.0  # 15 pips minimum for EURUSD/GBPUSD
+MIN_SL_PIPS_JPY = 20.0       # 20 pips minimum for GBPJPY/AUDJPY
+MIN_SL_PIPS_GOLD = 200.0     # $2.00 minimum for Gold
 
 # 🛑 MAXIMUM SL (Protects account from massive liquidity sweeps)
 MAX_SL_PIPS_STANDARD = 60.0  
