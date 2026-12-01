@@ -1,5 +1,6 @@
 import time
 import os
+import yfinance as yf
 import pandas as pd
 from tickerall import Tickerall
 from twelvedata import TDClient
@@ -48,9 +49,9 @@ MIN_SL_PIPS_JPY = 0.0
 MIN_SL_PIPS_GOLD = 0.0     
 
 # 🛑 MAXIMUM SL (Protects account from massive liquidity sweeps)
-MAX_SL_PIPS_STANDARD = 60.0  # 60 pips max risk on EURUSD/GBPUSD
-MAX_SL_PIPS_JPY = 80.0       # 80 pips max risk on GBPJPY/AUDJPY
-MAX_SL_GOLD = 15.0           # $15.00 max risk on XAUUSD
+MAX_SL_PIPS_STANDARD = 60.0  
+MAX_SL_PIPS_JPY = 80.0       
+MAX_SL_GOLD = 15.0           
 
 # --- FIXED LOT SIZES (Exness 'm' suffix) ---
 LOT_SIZES = {
@@ -76,7 +77,7 @@ ENTRY_FIELD_NAMES = [
     "entry_price", "entry", "open_price", "price_open", "openPrice", "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (Twelve Data Live Feed & Sweep Logic)...")
+print("Starting Advanced SMC Bot (Hybrid Data Engine: Twelve Data -> yfinance Fallback)...")
 
 
 # --- HELPER FUNCTIONS ---
@@ -303,9 +304,20 @@ def cleanup_invalid_orders():
 
             if o_symbol not in ticker_cache:
                 try:
-                    price_data = td.price(symbol=td_symbol).as_json()
-                    check_price = float(price_data['price'])
-                    df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index()
+                    # HYBRID DATA FETCH
+                    try:
+                        price_data = td.price(symbol=td_symbol).as_json()
+                        check_price = float(price_data['price'])
+                        df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index()
+                    except Exception:
+                        # Fallback to yfinance
+                        ticker = yf.Ticker(yf_symbol)
+                        df_h1 = ticker.history(period="2d", interval="1h")
+                        if isinstance(df_h1.columns, pd.MultiIndex):
+                            df_h1.columns = df_h1.columns.get_level_values(0)
+                        check_price = float(df_h1["Close"].iloc[-1])
+                        df_h1.columns = [c.lower() for c in df_h1.columns]
+
                     df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
                     h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
                     ticker_cache[o_symbol] = (check_price, h1_bullish)
@@ -339,20 +351,52 @@ def check_pair(yf_symbol, mt5_symbol):
 
     print(f"\n--- Checking {mt5_symbol} ({td_symbol}) ---")
 
+    data_source = "Twelve Data"
+
     try:
+        # 1. PRIMARY: TWELVE DATA
         price_data = td.price(symbol=td_symbol).as_json()
         live_price = float(price_data['price'])
-        print(f"   📡 Live Twelve Data price: {live_price}")
-
         df = td.time_series(symbol=td_symbol, interval="15min", outputsize=50).as_pandas().sort_index(ascending=True)
         df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index(ascending=True)
 
-        if df.empty or df_h1.empty or len(df) < 50: return
+        if df.empty or df_h1.empty or len(df) < 50: 
+            raise ValueError("Insufficient data from Twelve Data")
+            
+        print(f"   📡 Live Twelve Data price: {live_price}")
 
+    except Exception as e:
+        # 2. FALLBACK: YFINANCE
+        print(f"   ⚠️ Twelve Data Error ({repr(e)}). Falling back to yfinance...")
+        data_source = "yfinance (Fallback)"
+        try:
+            ticker = yf.Ticker(yf_symbol)
+            df = ticker.history(period="5d", interval="15m")
+            df_h1 = ticker.history(period="2d", interval="1h")
+            
+            if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
+            if isinstance(df_h1.columns, pd.MultiIndex): df_h1.columns = df_h1.columns.get_level_values(0)
+            
+            # Standardize to lowercase to match Twelve Data
+            df.columns = [c.lower() for c in df.columns]
+            df_h1.columns = [c.lower() for c in df_h1.columns]
+            
+            if df.empty or df_h1.empty or len(df) < 50:
+                raise ValueError("Insufficient data from yfinance")
+                
+            live_price = float(df["close"].iloc[-1])
+            print(f"   📡 Live yfinance price (Fallback): {live_price}")
+            
+        except Exception as yf_err:
+            print(f"   ❌ Both Twelve Data and yfinance failed: {repr(yf_err)}")
+            return
+
+    # Data is successfully loaded from one of the sources
+    try:
         df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
         h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
     except Exception as e:
-        print(f"⚠️ Twelve Data API Error: {repr(e)}")
+        print(f"   ⚠️ Error calculating H1 trend: {repr(e)}")
         return
 
     check_price = live_price
@@ -483,7 +527,7 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
     fmt_sl = fmt_price(symbol, sl)
     risk_distance = abs(fmt_entry - fmt_sl)
 
-    # 🛑 SAFETY CHECK 1: Maximum SL Limits (Protect against massive sweeps)
+    # 🛑 SAFETY CHECK 1: Maximum SL Limits
     if "XAU" in symbol:
         if risk_distance > MAX_SL_GOLD:
             print(f"❌ ABORTING TRADE: Gold SL too wide. Risk ({risk_distance:.2f}) > max allowed ({MAX_SL_GOLD}).")
@@ -558,5 +602,5 @@ else:
         print("✅ Scanning pairs...")
         for yf_sym, mt5_sym in PAIRS:
             check_pair(yf_sym, mt5_sym)
-            time.sleep(30) # Increased to 30s for Twelve Data rate limits
+            time.sleep(20)
 print("\nFinished. Going back to sleep.")
