@@ -282,7 +282,7 @@ def manage_open_trades():
 # --- GLOBAL CLEANUP ---
 def cleanup_invalid_orders():
     try:
-        all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
+        all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=3000) or []
         if not all_pending_orders: return
 
         ticker_cache = {}
@@ -402,7 +402,7 @@ def check_pair(yf_symbol, mt5_symbol):
     check_price = live_price
 
     try:
-        all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=500) or []
+        all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=3000) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
         positions = get_attr_safe(acc_detail, ["positions"], []) or []
 
