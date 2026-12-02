@@ -1,5 +1,6 @@
 import time
 import os
+import numpy as np
 import yfinance as yf
 import pandas as pd
 from tickerall import Tickerall
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 # --- CONFIGURATION & AUTO-CONNECT ---
 MIN_RR_RATIO = 3.0
 TRADES_PLACED_THIS_RUN = 0  
+ADX_THRESHOLD = 25.0  # 🛑 Minimum ADX to trade (Below 25 = Choppy)
 
 API_KEY = os.getenv("TICKERALL_API_KEY")
 MT5_LOGIN = os.getenv("MT5_LOGIN")
@@ -44,9 +46,9 @@ except Exception as e:
 MAX_OPEN_TRADES = 2
 
 # 🛑 MINIMUM SL (Restored to protect against spread and noise)
-MIN_SL_PIPS_STANDARD = 15.0  # 15 pips minimum for EURUSD/GBPUSD
-MIN_SL_PIPS_JPY = 20.0       # 20 pips minimum for GBPJPY/AUDJPY
-MIN_SL_PIPS_GOLD = 200.0     # $2.00 minimum for Gold
+MIN_SL_PIPS_STANDARD = 15.0  
+MIN_SL_PIPS_JPY = 20.0       
+MIN_SL_PIPS_GOLD = 200.0     
 
 # 🛑 MAXIMUM SL (Protects account from massive liquidity sweeps)
 MAX_SL_PIPS_STANDARD = 60.0  
@@ -77,7 +79,7 @@ ENTRY_FIELD_NAMES = [
     "entry_price", "entry", "open_price", "price_open", "openPrice", "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (Hybrid Data Engine: Twelve Data -> yfinance Fallback)...")
+print("Starting Advanced SMC Bot (ADX Regime Filter + Hybrid Data)...")
 
 
 # --- HELPER FUNCTIONS ---
@@ -149,6 +151,44 @@ def get_sl_buffer(symbol: str) -> float:
     if "JPY" in sym:
         return 0.020
     return 0.00020
+
+
+# 🛑 NEW: CALCULATE ADX (Average Directional Index)
+def calculate_adx(df, period=14):
+    try:
+        df['prev_close'] = df['close'].shift(1)
+        df['prev_high'] = df['high'].shift(1)
+        df['prev_low'] = df['low'].shift(1)
+
+        # True Range
+        df['tr1'] = df['high'] - df['low']
+        df['tr2'] = abs(df['high'] - df['prev_close'])
+        df['tr3'] = abs(df['low'] - df['prev_close'])
+        df['tr'] = df[['tr1', 'tr2', 'tr3']].max(axis=1)
+
+        # +DM and -DM
+        df['up_move'] = df['high'] - df['prev_high']
+        df['down_move'] = df['prev_low'] - df['low']
+        df['+dm'] = np.where((df['up_move'] > df['down_move']) & (df['up_move'] > 0), df['up_move'], 0.0)
+        df['-dm'] = np.where((df['down_move'] > df['up_move']) & (df['down_move'] > 0), df['down_move'], 0.0)
+
+        # Smoothed averages (Wilder's smoothing)
+        df['tr_smooth'] = df['tr'].ewm(alpha=1/period, adjust=False).mean()
+        df['+dm_smooth'] = df['+dm'].ewm(alpha=1/period, adjust=False).mean()
+        df['-dm_smooth'] = df['-dm'].ewm(alpha=1/period, adjust=False).mean()
+
+        # DI
+        df['+di'] = 100 * (df['+dm_smooth'] / df['tr_smooth'])
+        df['-di'] = 100 * (df['-dm_smooth'] / df['tr_smooth'])
+
+        # DX
+        df['dx'] = 100 * abs(df['+di'] - df['-di']) / (df['+di'] + df['-di'])
+
+        # ADX
+        df['adx'] = df['dx'].ewm(alpha=1/period, adjust=False).mean()
+        return df
+    except Exception:
+        return df
 
 
 # --- NEWS FILTER ---
@@ -304,17 +344,14 @@ def cleanup_invalid_orders():
 
             if o_symbol not in ticker_cache:
                 try:
-                    # HYBRID DATA FETCH
                     try:
                         price_data = td.price(symbol=td_symbol).as_json()
                         check_price = float(price_data['price'])
                         df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index()
                     except Exception:
-                        # Fallback to yfinance
                         ticker = yf.Ticker(yf_symbol)
                         df_h1 = ticker.history(period="2d", interval="1h")
-                        if isinstance(df_h1.columns, pd.MultiIndex):
-                            df_h1.columns = df_h1.columns.get_level_values(0)
+                        if isinstance(df_h1.columns, pd.MultiIndex): df_h1.columns = df_h1.columns.get_level_values(0)
                         check_price = float(df_h1["Close"].iloc[-1])
                         df_h1.columns = [c.lower() for c in df_h1.columns]
 
@@ -351,47 +388,45 @@ def check_pair(yf_symbol, mt5_symbol):
 
     print(f"\n--- Checking {mt5_symbol} ({td_symbol}) ---")
 
-    data_source = "Twelve Data"
-
+    # 1. FETCH DATA (Twelve Data -> yfinance Fallback)
     try:
-        # 1. PRIMARY: TWELVE DATA
         price_data = td.price(symbol=td_symbol).as_json()
         live_price = float(price_data['price'])
         df = td.time_series(symbol=td_symbol, interval="15min", outputsize=50).as_pandas().sort_index(ascending=True)
         df_h1 = td.time_series(symbol=td_symbol, interval="1h", outputsize=50).as_pandas().sort_index(ascending=True)
-
-        if df.empty or df_h1.empty or len(df) < 50: 
-            raise ValueError("Insufficient data from Twelve Data")
-            
+        if df.empty or df_h1.empty or len(df) < 50: raise ValueError("Insufficient data")
         print(f"   📡 Live Twelve Data price: {live_price}")
-
     except Exception as e:
-        # 2. FALLBACK: YFINANCE
         print(f"   ⚠️ Twelve Data Error ({repr(e)}). Falling back to yfinance...")
-        data_source = "yfinance (Fallback)"
         try:
             ticker = yf.Ticker(yf_symbol)
             df = ticker.history(period="5d", interval="15m")
             df_h1 = ticker.history(period="2d", interval="1h")
-            
             if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
             if isinstance(df_h1.columns, pd.MultiIndex): df_h1.columns = df_h1.columns.get_level_values(0)
-            
-            # Standardize to lowercase to match Twelve Data
             df.columns = [c.lower() for c in df.columns]
             df_h1.columns = [c.lower() for c in df_h1.columns]
-            
-            if df.empty or df_h1.empty or len(df) < 50:
-                raise ValueError("Insufficient data from yfinance")
-                
+            if df.empty or df_h1.empty or len(df) < 50: raise ValueError("Insufficient data")
             live_price = float(df["close"].iloc[-1])
             print(f"   📡 Live yfinance price (Fallback): {live_price}")
-            
         except Exception as yf_err:
             print(f"   ❌ Both Twelve Data and yfinance failed: {repr(yf_err)}")
             return
 
-    # Data is successfully loaded from one of the sources
+    # 2. CALCULATE ADX (REGIME FILTER)
+    df = calculate_adx(df)
+    current_adx = float(df['adx'].iloc[-1])
+    
+    if pd.isna(current_adx):
+        print("   ⚠️ Not enough data to calculate ADX. Skipping.")
+        return
+        
+    print(f"   📊 Current ADX: {current_adx:.2f}")
+    if current_adx < ADX_THRESHOLD:
+        print(f"   🛑 MARKET IS RANGING (ADX < {ADX_THRESHOLD}). Skipping {mt5_symbol}.")
+        return
+
+    # 3. TREND CALCULATION
     try:
         df_h1['EMA_50'] = df_h1['close'].ewm(span=50, adjust=False).mean()
         h1_bullish = float(df_h1['close'].iloc[-1]) > float(df_h1['EMA_50'].iloc[-1])
@@ -401,6 +436,7 @@ def check_pair(yf_symbol, mt5_symbol):
 
     check_price = live_price
 
+    # 4. GLOBAL VALIDATION
     try:
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=3000) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
@@ -440,7 +476,6 @@ def check_pair(yf_symbol, mt5_symbol):
     c3_low = float(df["low"].iloc[-1])
     curr_close = float(df["close"].iloc[-1])
 
-    # Sweep detection (last 20 candles)
     recent_lows = df["low"].iloc[-20:-1]
     recent_highs = df["high"].iloc[-20:-1]
     major_swing_low = float(recent_lows.min())
