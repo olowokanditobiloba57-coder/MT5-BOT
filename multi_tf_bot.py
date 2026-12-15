@@ -69,9 +69,7 @@ ALLOW_NEWS_TRADING = True
 
 PAIRS = [
     ("EURUSD=X", "EURUSDm"),
-    ("GBPUSD=X", "GBPUSDm"),
     ("GBPJPY=X", "GBPJPYm"),
-    ("AUDJPY=X", "AUDJPYm"),
     ("GC=F", "XAUUSDm"),
 ]
 
