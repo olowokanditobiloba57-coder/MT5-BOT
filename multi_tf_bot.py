@@ -51,12 +51,12 @@ MAX_OPEN_TRADES = 2
 # Minimum SL filters
 MIN_SL_PIPS_STANDARD = 15.0
 MIN_SL_PIPS_JPY = 20.0
-MIN_SL_PIPS_GOLD = 200.0   # $2.00
+MIN_SL_PIPS_GOLD = 1000.0   # $2.00
 
 # Maximum SL filters
 MAX_SL_PIPS_STANDARD = 60.0
 MAX_SL_PIPS_JPY = 80.0
-MAX_SL_GOLD = 8.0          # lowered from 15.0 to protect account
+MAX_SL_GOLD = 15.0          # lowered from 15.0 to protect account
 
 # --- FIXED LOT SIZES ---
 LOT_SIZES = {
