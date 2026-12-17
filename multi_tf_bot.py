@@ -13,15 +13,12 @@ MIN_RR_RATIO = 3.0
 TRADES_PLACED_THIS_RUN = 0
 ADX_THRESHOLD = 25.0
 
-# ATR-based SL / trailing
 ATR_SL_MULT = 1.5
 ATR_TRAIL_MULT = 2.0
 
-# Risk-per-trade sizing
-RISK_PER_TRADE_PERCENT = 0.005   # 0.5% of equity per trade
-USD_TO_ACCOUNT = 1500.0          # approximate NGN per USD for lot sizing
+RISK_PER_TRADE_PERCENT = 0.005
+USD_TO_ACCOUNT = 1500.0
 
-# H4 context
 H4_EMA_PERIOD = 20
 
 API_KEY = os.getenv("TICKERALL_API_KEY")
@@ -61,11 +58,11 @@ MAX_OPEN_TRADES = 2
 
 MIN_SL_PIPS_STANDARD = 15.0
 MIN_SL_PIPS_JPY = 20.0
-MIN_SL_PIPS_GOLD = 800.0   # $8 minimum Gold SL
+MIN_SL_PIPS_GOLD = 800.0
 
 MAX_SL_PIPS_STANDARD = 60.0
 MAX_SL_PIPS_JPY = 80.0
-MAX_SL_GOLD = 10.0         # $10 maximum Gold SL
+MAX_SL_GOLD = 10.0
 
 LOT_SIZES = {
     "EURUSDm": "0.05",
@@ -83,7 +80,6 @@ INITIAL_ACCOUNT_BALANCE = 1500000.00
 ACCOUNT_EQUITY = INITIAL_ACCOUNT_BALANCE
 ALLOW_NEWS_TRADING = True
 
-# Gold first, then Forex
 PAIRS = [
     ("GC=F", "XAUUSDm"),
     ("EURUSD=X", "EURUSDm"),
@@ -100,7 +96,6 @@ SYMBOL_MAP = {
     "XAUUSDm": "GC=F",
 }
 
-# Correlation groups
 CORRELATION_GROUPS = {
     "EURUSDm": {"EURUSDm", "GBPUSDm", "XAUUSDm"},
     "GBPUSDm": {"EURUSDm", "GBPUSDm", "XAUUSDm"},
@@ -114,7 +109,7 @@ ENTRY_FIELD_NAMES = [
     "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (ATR SL, Risk Sizing, H4 Context, Correlation Filter)...")
+print("Starting Advanced SMC Bot (Biquote H4 Fix + ATR SL + Risk Sizing + H4 Context + Correlation)...")
 
 
 # --- HELPERS ---
@@ -230,15 +225,17 @@ def resample_h4(df_h1: pd.DataFrame) -> pd.DataFrame:
     if df_h1 is None or df_h1.empty or "datetime" not in df_h1.columns:
         return pd.DataFrame()
 
-    d = df_h1.copy()
-    d = d.set_index("datetime")
-    h4 = d.resample("4h").agg({
-        "open": "first",
-        "high": "max",
-        "low": "min",
-        "close": "last",
-    }).dropna().reset_index()
-    return h4
+    try:
+        d = df_h1.copy().set_index("datetime")
+        h4 = d.resample("4h").agg({
+            "open": "first",
+            "high": "max",
+            "low": "min",
+            "close": "last",
+        }).dropna().reset_index()
+        return h4
+    except Exception:
+        return pd.DataFrame()
 
 
 def fetch_bq_ohlc(bq_symbol: str, intervals, limit=200):
@@ -270,11 +267,24 @@ def fetch_market_data(yf_symbol: str, mt5_symbol: str):
             raise ValueError("Invalid Biquote mid price")
 
         df = fetch_bq_ohlc(bq_symbol, ("15m", "15min"), 200)
-        df_h1 = fetch_bq_ohlc(bq_symbol, ("1h", "60min"), 500)
-        df_h4 = resample_h4(df_h1)
+        df_h1 = fetch_bq_ohlc(bq_symbol, ("1h", "60min"), 300)
 
-        if len(df) < 50 or len(df_h1) < 2 or len(df_h4) < 20:
-            raise ValueError("Insufficient Biquote candles/H4")
+        # Try direct 4h from Biquote first, then resample H1
+        df_h4 = pd.DataFrame()
+        try:
+            df_h4 = fetch_bq_ohlc(bq_symbol, ("4h",), 60)
+        except Exception:
+            df_h4 = pd.DataFrame()
+
+        if df_h4.empty:
+            df_h4 = resample_h4(df_h1)
+
+        print(f"   [DEBUG Biquote] M15={len(df)}, H1={len(df_h1)}, H4={len(df_h4)}")
+
+        if len(df) < 50 or len(df_h1) < 10 or len(df_h4) < 8:
+            raise ValueError(
+                f"Insufficient Biquote candles: M15={len(df)}, H1={len(df_h1)}, H4={len(df_h4)}"
+            )
 
         return live_price, df, df_h1, df_h4, "Biquote"
 
@@ -291,7 +301,9 @@ def fetch_market_data(yf_symbol: str, mt5_symbol: str):
         df_h1 = normalize_df(df_h1)
         df_h4 = resample_h4(df_h1)
 
-        if df.empty or df_h1.empty or len(df) < 50 or len(df_h4) < 20:
+        print(f"   [DEBUG yfinance] M15={len(df)}, H1={len(df_h1)}, H4={len(df_h4)}")
+
+        if df.empty or df_h1.empty or len(df) < 50 or len(df_h4) < 8:
             raise ValueError("Insufficient yfinance candles/H4")
 
         live_price = float(df["close"].iloc[-1])
@@ -453,14 +465,11 @@ def calculate_lot_size(symbol, risk_distance):
     sym = symbol.upper()
 
     if "XAU" in sym:
-        # 1 lot = 100 oz; $1 move = $100 per lot
         loss_per_lot = risk_distance * 100 * USD_TO_ACCOUNT
     elif "JPY" in sym:
-        # approx $6.67 per pip per lot for JPY pairs
         pips = risk_distance / 0.01
         loss_per_lot = pips * 6.67 * USD_TO_ACCOUNT
     else:
-        # $10 per pip per lot for standard USD pairs
         pips = risk_distance / 0.0001
         loss_per_lot = pips * 10 * USD_TO_ACCOUNT
 
@@ -751,10 +760,14 @@ def check_pair(yf_symbol, mt5_symbol):
         print(f"   ⚠️ Error calculating H1 trend: {repr(e)}")
         return
 
-    # 4. H4 context
+    # 4. H4 context (adaptive EMA period + adaptive lookback)
     try:
-        df_h4["EMA_20"] = df_h4["close"].ewm(span=H4_EMA_PERIOD, adjust=False).mean()
-        h4_bullish = float(df_h4["close"].iloc[-1]) > float(df_h4["EMA_20"].iloc[-1])
+        h4_len = len(df_h4)
+        h4_ema_period = min(H4_EMA_PERIOD, max(3, h4_len - 2))
+        df_h4["EMA_H4"] = df_h4["close"].ewm(span=h4_ema_period, adjust=False).mean()
+        h4_bullish = float(df_h4["close"].iloc[-1]) > float(df_h4["EMA_H4"].iloc[-1])
+        h4_lookback = min(20, h4_len)
+        print(f"   [DEBUG H4] len={h4_len}, ema_period={h4_ema_period}, lookback={h4_lookback}")
     except Exception as e:
         print(f"   ⚠️ Error calculating H4 trend: {repr(e)}")
         return
@@ -764,8 +777,8 @@ def check_pair(yf_symbol, mt5_symbol):
         return
 
     current_price = live_price
-    major_high = float(df_h4["high"].iloc[-20:].max())
-    major_low = float(df_h4["low"].iloc[-20:].min())
+    major_high = float(df_h4["high"].iloc[-h4_lookback:].max())
+    major_low = float(df_h4["low"].iloc[-h4_lookback:].min())
 
     # M15 range for discount/premium
     m15_high = float(df["high"].iloc[-50:].max())
@@ -792,7 +805,6 @@ def check_pair(yf_symbol, mt5_symbol):
 
     displacement = abs(c2_close - c2_open) > (atr * 1.5)
 
-    # Unmitigated + discount/premium
     bullish_fvg = (
         c3_low > c1_high
         and displacement
