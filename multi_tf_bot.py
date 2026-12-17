@@ -1,10 +1,10 @@
 import time
 import os
 import numpy as np
-import yfinance as yf
 import pandas as pd
+import yfinance as yf
 from tickerall import Tickerall
-from twelvedata import TDClient
+from biquote import Biquote
 from datetime import datetime, timedelta, timezone
 
 # --- CONFIGURATION & AUTO-CONNECT ---
@@ -16,10 +16,9 @@ API_KEY = os.getenv("TICKERALL_API_KEY")
 MT5_LOGIN = os.getenv("MT5_LOGIN")
 MT5_PASSWORD = os.getenv("MT5_PASSWORD")
 MT5_SERVER = os.getenv("MT5_SERVER")
-TD_API_KEY = os.getenv("TWELVE_DATA_API_KEY")
 
-if not all([API_KEY, MT5_LOGIN, MT5_PASSWORD, MT5_SERVER, TD_API_KEY]):
-    print("ERROR: Missing API credentials in GitHub Secrets.")
+if not all([API_KEY, MT5_LOGIN, MT5_PASSWORD, MT5_SERVER]):
+    print("ERROR: Missing MT5 or TickerAll credentials in GitHub Secrets.")
     exit(1)
 
 # --- WEEKEND FILTER ---
@@ -29,7 +28,7 @@ if (now.weekday() == 5) or (now.weekday() == 6 and now.hour < 21) or (now.weekda
     exit(0)
 
 client = Tickerall(api_key=API_KEY)
-td = TDClient(apikey=TD_API_KEY)
+bq = Biquote()
 
 print("Connecting to NairaProp account via TickerAll (Keep-Alive Mode)...")
 try:
@@ -51,12 +50,12 @@ MAX_OPEN_TRADES = 2
 # Minimum SL filters
 MIN_SL_PIPS_STANDARD = 15.0
 MIN_SL_PIPS_JPY = 20.0
-MIN_SL_PIPS_GOLD = 1000.0   # $2.00
+MIN_SL_PIPS_GOLD = 800.0   # only relevant if Gold is ever re-enabled
 
 # Maximum SL filters
 MAX_SL_PIPS_STANDARD = 60.0
 MAX_SL_PIPS_JPY = 80.0
-MAX_SL_GOLD = 15.0          # lowered from 15.0 to protect account
+MAX_SL_GOLD = 8.0
 
 # --- FIXED LOT SIZES ---
 LOT_SIZES = {
@@ -74,14 +73,15 @@ MAX_LOSS_LIMIT_PERCENT = 0.06
 INITIAL_ACCOUNT_BALANCE = 1500000.00
 ALLOW_NEWS_TRADING = True
 
-# Active scan pairs: only 3
+# Active scan pairs: 4 Forex pairs, NO Gold
 PAIRS = [
     ("EURUSD=X", "EURUSDm"),
+    ("GBPUSD=X", "GBPUSDm"),
     ("GBPJPY=X", "GBPJPYm"),
+    ("AUDJPY=X", "AUDJPYm"),
     ("GC=F", "XAUUSDm"),
 ]
-
-# Used for cleanup of any old pending orders, including removed pairs
+# Used only for cleanup of old pending orders, including removed Gold
 SYMBOL_MAP = {
     "EURUSDm": "EURUSD=X",
     "GBPUSDm": "GBPUSD=X",
@@ -95,7 +95,7 @@ ENTRY_FIELD_NAMES = [
     "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (ADX Filter + Hybrid Data + Correct SL Checks)...")
+print("Starting Advanced SMC Bot (Biquote Primary + yfinance Fallback + ADX Filter)...")
 
 
 # --- HELPERS ---
@@ -169,18 +169,90 @@ def get_sl_buffer(symbol: str) -> float:
     return 0.00020
 
 
-def to_td_symbol(yf_symbol: str) -> str:
-    clean = yf_symbol.replace("=X", "").replace("=F", "")
-    if clean == "GC":
-        return "XAU/USD"
-    if len(clean) == 6:
-        return clean[:3] + "/" + clean[3:]
-    return clean
+def to_bq_symbol(mt5_symbol: str) -> str:
+    sym = str(mt5_symbol or "").strip().upper()
+    if sym.endswith("M"):
+        sym = sym[:-1]
+    return sym
+
+
+def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.columns = [str(c).lower() for c in df.columns]
+    for time_col in ("datetime", "time", "date"):
+        if time_col in df.columns:
+            df[time_col] = pd.to_datetime(df[time_col], errors="coerce")
+            df = df.sort_values(time_col)
+            break
+    return df.reset_index(drop=True)
+
+
+def fetch_bq_ohlc(bq_symbol: str, intervals, limit=200):
+    last_err = None
+    for interval in intervals:
+        try:
+            rows = bq.ohlc(bq_symbol, interval=interval, limit=limit)
+            df = normalize_df(pd.DataFrame(rows))
+            if not df.empty and {"open", "high", "low", "close"}.issubset(df.columns):
+                return df
+            last_err = ValueError(f"Empty/invalid OHLC for interval {interval}")
+        except Exception as e:
+            last_err = e
+    raise last_err if last_err else ValueError("Biquote OHLC failed")
+
+
+def fetch_market_data(yf_symbol: str, mt5_symbol: str):
+    """
+    Returns (live_price, df_m15, df_h1, source) or None.
+    Biquote first. yfinance fallback only if Biquote fails.
+    """
+    bq_symbol = to_bq_symbol(mt5_symbol)
+
+    # 1. Biquote primary
+    try:
+        tick = bq.tick(bq_symbol)
+        live_price = float(tick.get("mid"))
+        if live_price <= 0:
+            raise ValueError("Invalid Biquote mid price")
+
+        df = fetch_bq_ohlc(bq_symbol, ("15m", "15min"), 200)
+        df_h1 = fetch_bq_ohlc(bq_symbol, ("1h", "60min"), 200)
+
+        if len(df) < 50 or len(df_h1) < 2:
+            raise ValueError("Insufficient Biquote candles")
+
+        return live_price, df, df_h1, "Biquote"
+
+    except Exception as e:
+        print(f"   ⚠️ Biquote failed ({repr(e)}). Falling back to yfinance...")
+
+    # 2. yfinance emergency fallback
+    try:
+        ticker = yf.Ticker(yf_symbol)
+        df = ticker.history(period="5d", interval="15m")
+        df_h1 = ticker.history(period="2d", interval="1h")
+
+        df = normalize_df(df)
+        df_h1 = normalize_df(df_h1)
+
+        if df.empty or df_h1.empty or len(df) < 50:
+            raise ValueError("Insufficient yfinance candles")
+
+        live_price = float(df["close"].iloc[-1])
+        return live_price, df, df_h1, "yfinance fallback"
+
+    except Exception as yf_err:
+        print(f"   ❌ Both Biquote and yfinance failed: {repr(yf_err)}")
+        return None
 
 
 # --- ADX ---
 def calculate_adx(df, period=14):
     try:
+        df = df.copy()
         df["prev_close"] = df["close"].shift(1)
         df["prev_high"] = df["high"].shift(1)
         df["prev_low"] = df["low"].shift(1)
@@ -207,6 +279,7 @@ def calculate_adx(df, period=14):
         df["dx"] = 100 * (df["+di"] - df["-di"]).abs() / denom.replace(0, np.nan)
         df["adx"] = df["dx"].ewm(alpha=1 / period, adjust=False).mean()
         return df
+
     except Exception:
         return df
 
@@ -392,26 +465,13 @@ def cleanup_invalid_orders():
             if not yf_symbol:
                 continue
 
-            td_symbol = to_td_symbol(yf_symbol)
-
             if o_symbol not in ticker_cache:
-                try:
-                    try:
-                        price_data = td.price(symbol=td_symbol).as_json()
-                        check_price = float(price_data["price"])
-                        df_h1 = td.time_series(
-                            symbol=td_symbol,
-                            interval="1h",
-                            outputsize=50
-                        ).as_pandas().sort_index()
-                    except Exception:
-                        ticker = yf.Ticker(yf_symbol)
-                        df_h1 = ticker.history(period="2d", interval="1h")
-                        if isinstance(df_h1.columns, pd.MultiIndex):
-                            df_h1.columns = df_h1.columns.get_level_values(0)
-                        df_h1.columns = [c.lower() for c in df_h1.columns]
-                        check_price = float(df_h1["close"].iloc[-1])
+                data = fetch_market_data(yf_symbol, o_symbol)
+                if not data:
+                    continue
+                check_price, _, df_h1, _ = data
 
+                try:
                     df_h1["EMA_50"] = df_h1["close"].ewm(span=50, adjust=False).mean()
                     h1_bullish = float(df_h1["close"].iloc[-1]) > float(df_h1["EMA_50"].iloc[-1])
                     ticker_cache[o_symbol] = (check_price, h1_bullish)
@@ -461,7 +521,7 @@ def check_pair(yf_symbol, mt5_symbol):
 
     print(f"\n--- Checking {mt5_symbol} ({yf_symbol}) ---")
 
-    # 0. GLOBAL VALIDATION FIRST (saves Twelve Data credits)
+    # 0. Global exposure validation first
     try:
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=3000) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
@@ -493,55 +553,13 @@ def check_pair(yf_symbol, mt5_symbol):
         print(f"⚠️ Error checking global risk: {repr(e)}")
         return
 
-    # 1. FETCH DATA
-    td_symbol = to_td_symbol(yf_symbol)
+    # 1. Fetch data
+    data = fetch_market_data(yf_symbol, mt5_symbol)
+    if not data:
+        return
 
-    try:
-        price_data = td.price(symbol=td_symbol).as_json()
-        live_price = float(price_data["price"])
-
-        df = td.time_series(
-            symbol=td_symbol,
-            interval="15min",
-            outputsize=50
-        ).as_pandas().sort_index(ascending=True)
-
-        df_h1 = td.time_series(
-            symbol=td_symbol,
-            interval="1h",
-            outputsize=50
-        ).as_pandas().sort_index(ascending=True)
-
-        if df.empty or df_h1.empty or len(df) < 50:
-            raise ValueError("Insufficient data")
-
-        print(f"   📡 Live Twelve Data price: {live_price}")
-
-    except Exception as e:
-        print(f"   ⚠️ Twelve Data Error ({repr(e)}). Falling back to yfinance...")
-
-        try:
-            ticker = yf.Ticker(yf_symbol)
-            df = ticker.history(period="5d", interval="15m")
-            df_h1 = ticker.history(period="2d", interval="1h")
-
-            if isinstance(df.columns, pd.MultiIndex):
-                df.columns = df.columns.get_level_values(0)
-            if isinstance(df_h1.columns, pd.MultiIndex):
-                df_h1.columns = df_h1.columns.get_level_values(0)
-
-            df.columns = [c.lower() for c in df.columns]
-            df_h1.columns = [c.lower() for c in df_h1.columns]
-
-            if df.empty or df_h1.empty or len(df) < 50:
-                raise ValueError("Insufficient data")
-
-            live_price = float(df["close"].iloc[-1])
-            print(f"   📡 Live yfinance price (Fallback): {live_price}")
-
-        except Exception as yf_err:
-            print(f"   ❌ Both Twelve Data and yfinance failed: {repr(yf_err)}")
-            return
+    live_price, df, df_h1, source = data
+    print(f"   📡 Live price ({source}): {live_price}")
 
     # 2. ADX REGIME FILTER
     df = calculate_adx(df)
@@ -806,6 +824,7 @@ else:
         print("✅ Scanning pairs...")
         for yf_sym, mt5_sym in PAIRS:
             check_pair(yf_sym, mt5_sym)
-            time.sleep(20)
+            time.sleep(5)
 
 print("\nFinished. Going back to sleep.")
+ 
