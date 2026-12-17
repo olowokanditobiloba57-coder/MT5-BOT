@@ -1,5 +1,6 @@
 import time
 import os
+import math
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -11,6 +12,17 @@ from datetime import datetime, timedelta, timezone
 MIN_RR_RATIO = 3.0
 TRADES_PLACED_THIS_RUN = 0
 ADX_THRESHOLD = 25.0
+
+# ATR-based SL / trailing
+ATR_SL_MULT = 1.5
+ATR_TRAIL_MULT = 2.0
+
+# Risk-per-trade sizing
+RISK_PER_TRADE_PERCENT = 0.005   # 0.5% of equity per trade
+USD_TO_ACCOUNT = 1500.0          # approximate NGN per USD for lot sizing
+
+# H4 context
+H4_EMA_PERIOD = 20
 
 API_KEY = os.getenv("TICKERALL_API_KEY")
 MT5_LOGIN = os.getenv("MT5_LOGIN")
@@ -47,17 +59,14 @@ except Exception as e:
 # --- SAFETY LIMITS ---
 MAX_OPEN_TRADES = 2
 
-# Minimum SL filters
 MIN_SL_PIPS_STANDARD = 15.0
 MIN_SL_PIPS_JPY = 20.0
-MIN_SL_PIPS_GOLD = 800.0   # only relevant if Gold is ever re-enabled
+MIN_SL_PIPS_GOLD = 800.0   # $8 minimum Gold SL
 
-# Maximum SL filters
 MAX_SL_PIPS_STANDARD = 60.0
 MAX_SL_PIPS_JPY = 80.0
-MAX_SL_GOLD = 8.0
+MAX_SL_GOLD = 10.0         # $10 maximum Gold SL
 
-# --- FIXED LOT SIZES ---
 LOT_SIZES = {
     "EURUSDm": "0.05",
     "GBPUSDm": "0.05",
@@ -71,9 +80,10 @@ DEFAULT_LOT_SIZE = "0.01"
 DAILY_LOSS_LIMIT_PERCENT = 0.03
 MAX_LOSS_LIMIT_PERCENT = 0.06
 INITIAL_ACCOUNT_BALANCE = 1500000.00
+ACCOUNT_EQUITY = INITIAL_ACCOUNT_BALANCE
 ALLOW_NEWS_TRADING = True
 
-# Active scan pairs: 4 Forex pairs, NO Gold
+# Gold first, then Forex
 PAIRS = [
     ("GC=F", "XAUUSDm"),
     ("EURUSD=X", "EURUSDm"),
@@ -81,7 +91,7 @@ PAIRS = [
     ("GBPJPY=X", "GBPJPYm"),
     ("AUDJPY=X", "AUDJPYm"),
 ]
-# Used only for cleanup of old pending orders, including removed Gold
+
 SYMBOL_MAP = {
     "EURUSDm": "EURUSD=X",
     "GBPUSDm": "GBPUSD=X",
@@ -90,12 +100,21 @@ SYMBOL_MAP = {
     "XAUUSDm": "GC=F",
 }
 
+# Correlation groups
+CORRELATION_GROUPS = {
+    "EURUSDm": {"EURUSDm", "GBPUSDm", "XAUUSDm"},
+    "GBPUSDm": {"EURUSDm", "GBPUSDm", "XAUUSDm"},
+    "XAUUSDm": {"EURUSDm", "GBPUSDm", "XAUUSDm"},
+    "GBPJPYm": {"GBPJPYm", "AUDJPYm"},
+    "AUDJPYm": {"GBPJPYm", "AUDJPYm"},
+}
+
 ENTRY_FIELD_NAMES = [
     "entry_price", "entry", "open_price", "price_open", "openPrice",
     "price", "avg_price", "average_price", "open"
 ]
 
-print("Starting Advanced SMC Bot (Biquote Primary + yfinance Fallback + ADX Filter)...")
+print("Starting Advanced SMC Bot (ATR SL, Risk Sizing, H4 Context, Correlation Filter)...")
 
 
 # --- HELPERS ---
@@ -179,15 +198,47 @@ def to_bq_symbol(mt5_symbol: str) -> str:
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return pd.DataFrame()
+
+    df = df.copy()
+
+    if isinstance(df.index, pd.DatetimeIndex):
+        df = df.reset_index()
+
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
+
     df.columns = [str(c).lower() for c in df.columns]
-    for time_col in ("datetime", "time", "date"):
-        if time_col in df.columns:
-            df[time_col] = pd.to_datetime(df[time_col], errors="coerce")
-            df = df.sort_values(time_col)
-            break
-    return df.reset_index(drop=True)
+
+    if "datetime" not in df.columns:
+        for c in ("date", "time", "index"):
+            if c in df.columns:
+                df = df.rename(columns={c: "datetime"})
+                break
+
+    for c in ("open", "high", "low", "close"):
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    if "datetime" in df.columns:
+        df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
+        df = df.dropna(subset=["datetime"]).sort_values("datetime").reset_index(drop=True)
+
+    return df
+
+
+def resample_h4(df_h1: pd.DataFrame) -> pd.DataFrame:
+    if df_h1 is None or df_h1.empty or "datetime" not in df_h1.columns:
+        return pd.DataFrame()
+
+    d = df_h1.copy()
+    d = d.set_index("datetime")
+    h4 = d.resample("4h").agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+    }).dropna().reset_index()
+    return h4
 
 
 def fetch_bq_ohlc(bq_symbol: str, intervals, limit=200):
@@ -206,8 +257,8 @@ def fetch_bq_ohlc(bq_symbol: str, intervals, limit=200):
 
 def fetch_market_data(yf_symbol: str, mt5_symbol: str):
     """
-    Returns (live_price, df_m15, df_h1, source) or None.
-    Biquote first. yfinance fallback only if Biquote fails.
+    Returns (live_price, df_m15, df_h1, df_h4, source) or None.
+    Biquote first, yfinance fallback.
     """
     bq_symbol = to_bq_symbol(mt5_symbol)
 
@@ -219,34 +270,51 @@ def fetch_market_data(yf_symbol: str, mt5_symbol: str):
             raise ValueError("Invalid Biquote mid price")
 
         df = fetch_bq_ohlc(bq_symbol, ("15m", "15min"), 200)
-        df_h1 = fetch_bq_ohlc(bq_symbol, ("1h", "60min"), 200)
+        df_h1 = fetch_bq_ohlc(bq_symbol, ("1h", "60min"), 500)
+        df_h4 = resample_h4(df_h1)
 
-        if len(df) < 50 or len(df_h1) < 2:
-            raise ValueError("Insufficient Biquote candles")
+        if len(df) < 50 or len(df_h1) < 2 or len(df_h4) < 20:
+            raise ValueError("Insufficient Biquote candles/H4")
 
-        return live_price, df, df_h1, "Biquote"
+        return live_price, df, df_h1, df_h4, "Biquote"
 
     except Exception as e:
         print(f"   ⚠️ Biquote failed ({repr(e)}). Falling back to yfinance...")
 
-    # 2. yfinance emergency fallback
+    # 2. yfinance fallback
     try:
         ticker = yf.Ticker(yf_symbol)
         df = ticker.history(period="5d", interval="15m")
-        df_h1 = ticker.history(period="2d", interval="1h")
+        df_h1 = ticker.history(period="30d", interval="1h")
 
         df = normalize_df(df)
         df_h1 = normalize_df(df_h1)
+        df_h4 = resample_h4(df_h1)
 
-        if df.empty or df_h1.empty or len(df) < 50:
-            raise ValueError("Insufficient yfinance candles")
+        if df.empty or df_h1.empty or len(df) < 50 or len(df_h4) < 20:
+            raise ValueError("Insufficient yfinance candles/H4")
 
         live_price = float(df["close"].iloc[-1])
-        return live_price, df, df_h1, "yfinance fallback"
+        return live_price, df, df_h1, df_h4, "yfinance fallback"
 
     except Exception as yf_err:
         print(f"   ❌ Both Biquote and yfinance failed: {repr(yf_err)}")
         return None
+
+
+# --- ATR ---
+def calculate_atr(df, period=14):
+    try:
+        df = df.copy()
+        prev_close = df["close"].shift(1)
+        tr1 = df["high"] - df["low"]
+        tr2 = (df["high"] - prev_close).abs()
+        tr3 = (df["low"] - prev_close).abs()
+        df["tr"] = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        df["atr"] = df["tr"].ewm(alpha=1 / period, adjust=False).mean()
+        return df
+    except Exception:
+        return df
 
 
 # --- ADX ---
@@ -284,6 +352,47 @@ def calculate_adx(df, period=14):
         return df
 
 
+# --- PIVOT SWEEP HELPERS ---
+def find_pivot_low(df, lookback=20, wing=2):
+    try:
+        lows = df["low"].values
+        n = len(lows)
+        max_i = n - wing - 2
+        min_i = max(n - lookback, wing)
+        for i in range(max_i, min_i, -1):
+            left_ok = all(lows[i] <= lows[i - j] for j in range(1, wing + 1))
+            right_ok = all(lows[i] <= lows[i + j] for j in range(1, wing + 1))
+            if left_ok and right_ok:
+                return float(lows[i])
+    except Exception:
+        pass
+    return None
+
+
+def find_pivot_high(df, lookback=20, wing=2):
+    try:
+        highs = df["high"].values
+        n = len(highs)
+        max_i = n - wing - 2
+        min_i = max(n - lookback, wing)
+        for i in range(max_i, min_i, -1):
+            left_ok = all(highs[i] >= highs[i - j] for j in range(1, wing + 1))
+            right_ok = all(highs[i] >= highs[i + j] for j in range(1, wing + 1))
+            if left_ok and right_ok:
+                return float(highs[i])
+    except Exception:
+        pass
+    return None
+
+
+def correlation_blocked(symbol, active_symbols):
+    group = CORRELATION_GROUPS.get(symbol)
+    if not group:
+        return False
+    others = (active_symbols - {symbol}) & group
+    return len(others) > 0
+
+
 # --- NEWS FILTER ---
 def is_news_time():
     if ALLOW_NEWS_TRADING:
@@ -305,11 +414,13 @@ def is_news_time():
 
 # --- PROP FIRM CHECK ---
 def check_prop_firm_rules():
+    global ACCOUNT_EQUITY
     try:
         acc_detail = client.accounts.get(ACCOUNT_ID)
         acc_info = get_attr_safe(acc_detail, ["account"], acc_detail)
         balance = float(get_attr_safe(acc_info, ["balance"], 0.0) or 0.0)
         equity = float(get_attr_safe(acc_info, ["equity"], 0.0) or 0.0)
+        ACCOUNT_EQUITY = equity
 
         current_daily_loss = ((balance - equity) / balance) if balance > 0 else 0.0
         total_loss = ((INITIAL_ACCOUNT_BALANCE - equity) / INITIAL_ACCOUNT_BALANCE) if INITIAL_ACCOUNT_BALANCE > 0 else 0.0
@@ -329,6 +440,38 @@ def check_prop_firm_rules():
     except Exception as e:
         print(f"⚠️ Could not check rules: {repr(e)}. Proceeding.")
         return True
+
+
+# --- RISK-PERCENT LOT SIZING ---
+def calculate_lot_size(symbol, risk_distance):
+    max_lot = float(LOT_SIZES.get(symbol, DEFAULT_LOT_SIZE))
+    risk_amount = ACCOUNT_EQUITY * RISK_PER_TRADE_PERCENT
+
+    if risk_amount <= 0 or risk_distance <= 0:
+        return max_lot
+
+    sym = symbol.upper()
+
+    if "XAU" in sym:
+        # 1 lot = 100 oz; $1 move = $100 per lot
+        loss_per_lot = risk_distance * 100 * USD_TO_ACCOUNT
+    elif "JPY" in sym:
+        # approx $6.67 per pip per lot for JPY pairs
+        pips = risk_distance / 0.01
+        loss_per_lot = pips * 6.67 * USD_TO_ACCOUNT
+    else:
+        # $10 per pip per lot for standard USD pairs
+        pips = risk_distance / 0.0001
+        loss_per_lot = pips * 10 * USD_TO_ACCOUNT
+
+    if loss_per_lot <= 0:
+        return max_lot
+
+    raw_lot = risk_amount / loss_per_lot
+    lot = math.floor(raw_lot * 100) / 100
+    lot = max(0.01, lot)
+    lot = min(lot, max_lot)
+    return round(lot, 2)
 
 
 # --- MANAGE OPEN TRADES ---
@@ -386,6 +529,19 @@ def manage_open_trades():
             if risk_distance <= 0:
                 continue
 
+            # ATR for adaptive trailing
+            atr = None
+            try:
+                yf_symbol = SYMBOL_MAP.get(symbol)
+                if yf_symbol:
+                    data = fetch_market_data(yf_symbol, symbol)
+                    if data:
+                        _, df_pos, _, _, _ = data
+                        df_pos = calculate_atr(df_pos)
+                        atr = float(df_pos["atr"].iloc[-1])
+            except Exception:
+                atr = None
+
             buf = get_pip_buffer(symbol, tier_step=1)
             new_sl = None
 
@@ -393,16 +549,16 @@ def manage_open_trades():
                 profit_r = (current_price - entry) / risk_distance
                 print(f"   📈 {symbol} (#{ticket}) BUY profit_r={profit_r:.2f}R")
 
-                if profit_r >= 2.5:
-                    candidate = max(entry + (risk_distance * 1.5) + buf, current_price - risk_distance)
-                elif profit_r >= 2.0:
-                    candidate = entry + (risk_distance * 1.0) + buf
-                elif profit_r >= 1.5:
-                    candidate = entry + (risk_distance * 0.5) + buf
-                elif profit_r >= 1.0:
+                candidate = None
+                if profit_r >= 1.0:
                     candidate = entry + buf
-                else:
-                    candidate = None
+                if profit_r >= 1.5 and atr:
+                    atr_candidate = current_price - (atr * ATR_TRAIL_MULT)
+                    candidate = atr_candidate if candidate is None else max(candidate, atr_candidate)
+                if profit_r >= 2.0:
+                    candidate = max(candidate if candidate is not None else entry, entry + risk_distance * 1.0 + buf)
+                if profit_r >= 2.5:
+                    candidate = max(candidate if candidate is not None else entry, entry + risk_distance * 1.5 + buf)
 
                 if candidate is not None:
                     formatted = fmt_price(symbol, candidate)
@@ -413,16 +569,16 @@ def manage_open_trades():
                 profit_r = (entry - current_price) / risk_distance
                 print(f"   📉 {symbol} (#{ticket}) SELL profit_r={profit_r:.2f}R")
 
-                if profit_r >= 2.5:
-                    candidate = min(entry - (risk_distance * 1.5) - buf, current_price + risk_distance)
-                elif profit_r >= 2.0:
-                    candidate = entry - (risk_distance * 1.0) - buf
-                elif profit_r >= 1.5:
-                    candidate = entry - (risk_distance * 0.5) - buf
-                elif profit_r >= 1.0:
+                candidate = None
+                if profit_r >= 1.0:
                     candidate = entry - buf
-                else:
-                    candidate = None
+                if profit_r >= 1.5 and atr:
+                    atr_candidate = current_price + (atr * ATR_TRAIL_MULT)
+                    candidate = atr_candidate if candidate is None else min(candidate, atr_candidate)
+                if profit_r >= 2.0:
+                    candidate = min(candidate if candidate is not None else entry, entry - risk_distance * 1.0 - buf)
+                if profit_r >= 2.5:
+                    candidate = min(candidate if candidate is not None else entry, entry - risk_distance * 1.5 - buf)
 
                 if candidate is not None:
                     formatted = fmt_price(symbol, candidate)
@@ -469,7 +625,7 @@ def cleanup_invalid_orders():
                 data = fetch_market_data(yf_symbol, o_symbol)
                 if not data:
                     continue
-                check_price, _, df_h1, _ = data
+                check_price, _, df_h1, _, _ = data
 
                 try:
                     df_h1["EMA_50"] = df_h1["close"].ewm(span=50, adjust=False).mean()
@@ -521,7 +677,7 @@ def check_pair(yf_symbol, mt5_symbol):
 
     print(f"\n--- Checking {mt5_symbol} ({yf_symbol}) ---")
 
-    # 0. Global exposure validation first
+    # 0. Global exposure validation
     try:
         all_pending_orders = client.orders.list_pending(ACCOUNT_ID, wait_ms=3000) or []
         acc_detail = client.accounts.get(ACCOUNT_ID)
@@ -549,6 +705,14 @@ def check_pair(yf_symbol, mt5_symbol):
                 print(f"ℹ️ Active position already exists for {mt5_symbol}. Skipping.")
                 return
 
+        active_symbols = set(valid_pending_symbols)
+        for pos in positions:
+            active_symbols.add(str(get_attr_safe(pos, ["symbol", "instrument"], "")))
+
+        if correlation_blocked(mt5_symbol, active_symbols):
+            print(f"🛑 CORRELATION FILTER: another correlated symbol is active. Skipping {mt5_symbol}.")
+            return
+
     except Exception as e:
         print(f"⚠️ Error checking global risk: {repr(e)}")
         return
@@ -558,11 +722,12 @@ def check_pair(yf_symbol, mt5_symbol):
     if not data:
         return
 
-    live_price, df, df_h1, source = data
+    live_price, df, df_h1, df_h4, source = data
     print(f"   📡 Live price ({source}): {live_price}")
 
-    # 2. ADX REGIME FILTER
+    # 2. ADX + ATR
     df = calculate_adx(df)
+    df = calculate_atr(df)
     current_adx = float(df["adx"].iloc[-1])
 
     if pd.isna(current_adx):
@@ -574,7 +739,11 @@ def check_pair(yf_symbol, mt5_symbol):
         print(f"   🛑 MARKET IS RANGING (ADX < {ADX_THRESHOLD}). Skipping {mt5_symbol}.")
         return
 
-    # 3. H1 TREND
+    atr = float(df["atr"].iloc[-1])
+    sl_buffer = max(get_sl_buffer(mt5_symbol), atr * ATR_SL_MULT)
+    print(f"   📐 ATR: {atr:.5f}, SL buffer: {sl_buffer:.5f}")
+
+    # 3. H1 trend
     try:
         df_h1["EMA_50"] = df_h1["close"].ewm(span=50, adjust=False).mean()
         h1_bullish = float(df_h1["close"].iloc[-1]) > float(df_h1["EMA_50"].iloc[-1])
@@ -582,45 +751,95 @@ def check_pair(yf_symbol, mt5_symbol):
         print(f"   ⚠️ Error calculating H1 trend: {repr(e)}")
         return
 
-    current_price = live_price
-    sl_buffer = get_sl_buffer(mt5_symbol)
+    # 4. H4 context
+    try:
+        df_h4["EMA_20"] = df_h4["close"].ewm(span=H4_EMA_PERIOD, adjust=False).mean()
+        h4_bullish = float(df_h4["close"].iloc[-1]) > float(df_h4["EMA_20"].iloc[-1])
+    except Exception as e:
+        print(f"   ⚠️ Error calculating H4 trend: {repr(e)}")
+        return
 
-    major_high = float(df["high"].iloc[-50:].max())
-    major_low = float(df["low"].iloc[-50:].min())
+    if h4_bullish != h1_bullish:
+        print(f"   🛑 H4/H1 NOT ALIGNED (H4={h4_bullish}, H1={h1_bullish}). Skipping.")
+        return
+
+    current_price = live_price
+    major_high = float(df_h4["high"].iloc[-20:].max())
+    major_low = float(df_h4["low"].iloc[-20:].min())
+
+    # M15 range for discount/premium
+    m15_high = float(df["high"].iloc[-50:].max())
+    m15_low = float(df["low"].iloc[-50:].min())
+    equilibrium = (m15_high + m15_low) / 2
+
+    curr_open = float(df["open"].iloc[-1])
+    curr_close = float(df["close"].iloc[-1])
+    curr_low = float(df["low"].iloc[-1])
+    curr_high = float(df["high"].iloc[-1])
+    body_size = abs(curr_close - curr_open)
+    lower_wick = min(curr_open, curr_close) - curr_low
+    upper_wick = curr_high - max(curr_open, curr_close)
 
     # ==========================================
     # STRATEGY 1: SMC FVG + LIQUIDITY SWEEP
     # ==========================================
     c1_high = float(df["high"].iloc[-3])
     c1_low = float(df["low"].iloc[-3])
+    c2_open = float(df["open"].iloc[-2])
+    c2_close = float(df["close"].iloc[-2])
     c3_high = float(df["high"].iloc[-1])
     c3_low = float(df["low"].iloc[-1])
-    curr_close = float(df["close"].iloc[-1])
 
-    recent_lows = df["low"].iloc[-20:-1]
-    recent_highs = df["high"].iloc[-20:-1]
-    major_swing_low = float(recent_lows.min())
-    major_swing_high = float(recent_highs.max())
+    displacement = abs(c2_close - c2_open) > (atr * 1.5)
 
-    bullish_sweep = (float(df["low"].iloc[-1]) < major_swing_low) and (curr_close > major_swing_low)
-    bearish_sweep = (float(df["high"].iloc[-1]) > major_swing_high) and (curr_close < major_swing_high)
+    # Unmitigated + discount/premium
+    bullish_fvg = (
+        c3_low > c1_high
+        and displacement
+        and c1_high < equilibrium
+        and curr_close > c1_high
+    )
 
-    if (c3_low > c1_high) and h1_bullish:
-        print("🟢 SMC Bullish FVG -> Limit Order")
+    bearish_fvg = (
+        c3_high < c1_low
+        and displacement
+        and c1_low > equilibrium
+        and curr_close < c1_low
+    )
+
+    pivot_low = find_pivot_low(df, lookback=20, wing=2)
+    pivot_high = find_pivot_high(df, lookback=20, wing=2)
+
+    bullish_sweep = (
+        pivot_low is not None
+        and curr_low < pivot_low
+        and curr_close > pivot_low
+        and lower_wick >= body_size
+    )
+
+    bearish_sweep = (
+        pivot_high is not None
+        and curr_high > pivot_high
+        and curr_close < pivot_high
+        and upper_wick >= body_size
+    )
+
+    if bullish_fvg and h1_bullish:
+        print("🟢 SMC Bullish FVG (displacement + discount + unmitigated) -> Limit Order")
         if bullish_sweep:
-            print("   🛡️ Liquidity Sweep Detected! SL below sweep wick.")
-            sl = float(df["low"].iloc[-1]) - sl_buffer
+            print("   🛡️ Confirmed pivot sweep + reclaim. SL below sweep wick.")
+            sl = curr_low - sl_buffer
         else:
             sl = float(df["low"].iloc[-3:].min()) - sl_buffer
 
         execute_trade(mt5_symbol, "buy", "limit", c1_high, sl, major_high, current_price)
         return
 
-    elif (c3_high < c1_low) and not h1_bullish:
-        print("🔴 SMC Bearish FVG -> Limit Order")
+    elif bearish_fvg and not h1_bullish:
+        print("🔴 SMC Bearish FVG (displacement + premium + unmitigated) -> Limit Order")
         if bearish_sweep:
-            print("   🛡️ Liquidity Sweep Detected! SL above sweep wick.")
-            sl = float(df["high"].iloc[-1]) + sl_buffer
+            print("   🛡️ Confirmed pivot sweep + reclaim. SL above sweep wick.")
+            sl = curr_high + sl_buffer
         else:
             sl = float(df["high"].iloc[-3:].max()) + sl_buffer
 
@@ -633,9 +852,6 @@ def check_pair(yf_symbol, mt5_symbol):
     recent_high = float(df["high"].iloc[-25:-1].max())
     recent_low = float(df["low"].iloc[-25:-1].min())
     prev_close = float(df["close"].iloc[-2])
-    curr_open = float(df["open"].iloc[-1])
-    curr_low = float(df["low"].iloc[-1])
-    curr_high = float(df["high"].iloc[-1])
 
     if (prev_close > recent_high) and (curr_low <= recent_high) and (curr_close > curr_open) and h1_bullish:
         print("🟢 Bullish B&R -> Limit Order")
@@ -652,9 +868,6 @@ def check_pair(yf_symbol, mt5_symbol):
     # ==========================================
     # STRATEGY 3: APA (PIN BAR / ENGULFING)
     # ==========================================
-    body_size = abs(curr_close - curr_open)
-    lower_wick = min(curr_open, curr_close) - curr_low
-    upper_wick = curr_high - max(curr_open, curr_close)
     prev_open = float(df["open"].iloc[-2])
 
     bull_pin = (lower_wick > (body_size * 2)) and (upper_wick < body_size) and (curr_close > curr_open)
@@ -688,7 +901,6 @@ def check_pair(yf_symbol, mt5_symbol):
 def execute_trade(symbol, side, order_type, entry_price, sl, original_major_target, current_price):
     global TRADES_PLACED_THIS_RUN
 
-    current_lot = float(LOT_SIZES.get(symbol, DEFAULT_LOT_SIZE))
     order_side = "BUY" if side.lower() == "buy" else "SELL"
 
     fmt_entry = fmt_price(symbol, entry_price)
@@ -699,7 +911,7 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
         print(f"❌ Invalid risk_distance (0) for {symbol}. Aborting order.")
         return
 
-    # 🛑 SAFETY CHECK 0: Minimum SL Limits
+    # Minimum SL
     if "XAU" in symbol:
         min_sl = MIN_SL_PIPS_GOLD * 0.01
     elif "JPY" in symbol:
@@ -714,7 +926,7 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
         )
         return
 
-    # 🛑 SAFETY CHECK 1: Maximum SL Limits
+    # Maximum SL
     if "XAU" in symbol:
         if risk_distance > MAX_SL_GOLD:
             print(
@@ -739,7 +951,11 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
             )
             return
 
-    # 🛑 SAFETY CHECK 2: Validate Limit Order placement
+    # Risk-percent lot sizing
+    current_lot = calculate_lot_size(symbol, risk_distance)
+    print(f"   📦 Risk sizing: equity={ACCOUNT_EQUITY:.2f}, risk%={RISK_PER_TRADE_PERCENT*100:.2f}%, lot={current_lot}")
+
+    # Validate limit price
     if order_type == "limit":
         if "XAU" in symbol:
             buffer = 0.50
@@ -808,7 +1024,7 @@ def execute_trade(symbol, side, order_type, entry_price, sl, original_major_targ
 # --- MAIN RUN ---
 TRADES_PLACED_THIS_RUN = 0
 
-print("1. Managing open trades (Trailing Stop Engine & Ghost Cleanup)...")
+print("1. Managing open trades (ATR Trailing + Ghost Cleanup)...")
 manage_open_trades()
 
 print("\n2. Cleaning up invalid pending orders...")
@@ -827,4 +1043,3 @@ else:
             time.sleep(5)
 
 print("\nFinished. Going back to sleep.")
- 
