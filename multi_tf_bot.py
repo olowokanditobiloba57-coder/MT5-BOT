@@ -75,11 +75,11 @@ ALLOW_NEWS_TRADING = True
 
 # Active scan pairs: 4 Forex pairs, NO Gold
 PAIRS = [
+    ("GC=F", "XAUUSDm"),
     ("EURUSD=X", "EURUSDm"),
     ("GBPUSD=X", "GBPUSDm"),
     ("GBPJPY=X", "GBPJPYm"),
     ("AUDJPY=X", "AUDJPYm"),
-    ("GC=F", "XAUUSDm"),
 ]
 # Used only for cleanup of old pending orders, including removed Gold
 SYMBOL_MAP = {
